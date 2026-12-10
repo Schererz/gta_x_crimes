@@ -1,5 +1,9 @@
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import time
+from typing import Iterator
 
 import polars as pl
 import psutil
@@ -7,10 +11,70 @@ import psutil
 RAIZ = Path(__file__).resolve().parent.parent
 LOG_BENCH_CSV = RAIZ / "data" / "processed" / "historico_benchmarks.csv"
 
+ORDEM_COLUNAS = [
+    "timestamp_utc",
+    "etapa",
+    "ferramenta",
+    "modo",
+    "formato_entrada",
+    "formato_saida",
+    "tamanho_entrada_mb",
+    "tamanho_saida_mb",
+    "linhas_saida",
+    "colunas_saida",
+    "tempo_s",
+    "pico_mem_mb",
+]
+
 
 def pico_memoria_mb() -> float:
     info = psutil.Process().memory_info()
-    return round(getattr(info, "peak_wset", info.rss) / 1e6, 2)
+    # peak_wset captura o pico de working set no Windows; rss serve de fallback nos demais SOs
+    pico_bytes = getattr(info, "peak_wset", info.rss)
+    return round(pico_bytes / (1024 * 1024), 2)
+
+
+def tamanho_arquivo_mb(caminho: Path | str | list[Path | str] | None) -> float | None:
+    if caminho is None:
+        return None
+
+    caminhos = caminho if isinstance(caminho, list) else [caminho]
+    total_bytes = 0
+    encontrou = False
+
+    for item in caminhos:
+        p = Path(item)
+        if p.exists() and p.is_file():
+            total_bytes += p.stat().st_size
+            encontrou = True
+
+    if not encontrou:
+        return None
+
+    return round(total_bytes / (1024 * 1024), 4)
+
+
+@dataclass
+class ResultadoMedicao:
+    tempo_s: float = 0.0
+    pico_mem_mb: float = 0.0
+
+
+@contextmanager
+def medir_bloco() -> Iterator[ResultadoMedicao]:
+    res = ResultadoMedicao()
+    inicio = time.perf_counter()
+    try:
+        yield res
+    finally:
+        res.tempo_s = round(time.perf_counter() - inicio, 4)
+        res.pico_mem_mb = pico_memoria_mb()
+
+
+def _ordenar_colunas(df: pl.DataFrame) -> pl.DataFrame:
+    principais = [c for c in ORDEM_COLUNAS if c in df.columns]
+    extras = [c for c in df.columns if c not in ORDEM_COLUNAS]
+    return df.select(principais + extras)
 
 
 def registrar_benchmark(
@@ -22,6 +86,9 @@ def registrar_benchmark(
     colunas_saida: int,
     tempo_s: float,
     pico_mem_mb: float,
+    formato_saida: str = "-",
+    tamanho_entrada_mb: float | None = None,
+    tamanho_saida_mb: float | None = None,
     caminho_log: Path = LOG_BENCH_CSV,
 ) -> pl.DataFrame:
     caminho_log.parent.mkdir(parents=True, exist_ok=True)
@@ -33,10 +100,13 @@ def registrar_benchmark(
             "ferramenta": [ferramenta],
             "modo": [modo],
             "formato_entrada": [formato_entrada],
-            "linhas_saida": [linhas_saida],
-            "colunas_saida": [colunas_saida],
-            "tempo_s": [round(tempo_s, 4)],
-            "pico_mem_mb": [pico_mem_mb],
+            "formato_saida": [formato_saida],
+            "tamanho_entrada_mb": pl.Series([tamanho_entrada_mb], dtype=pl.Float64),
+            "tamanho_saida_mb": pl.Series([tamanho_saida_mb], dtype=pl.Float64),
+            "linhas_saida": [int(linhas_saida)],
+            "colunas_saida": [int(colunas_saida)],
+            "tempo_s": [round(float(tempo_s), 4)],
+            "pico_mem_mb": [float(pico_mem_mb)],
         }
     )
 
@@ -46,5 +116,6 @@ def registrar_benchmark(
     else:
         df_total = nova_linha
 
+    df_total = _ordenar_colunas(df_total)
     df_total.write_csv(caminho_log)
     return df_total
