@@ -15,58 +15,20 @@ PASTA_PROC = RAIZ / "data" / "processed"
 BASE_CRIMES_SEM_EXT = PASTA_PROC / "crimes_mensal_estado_2012_2014"
 SAIDA_CRUZADA_SEM_EXT = PASTA_PROC / "crimes_gtav_mensal_estado_2012_2014"
 
-# Mapeamento dos 50 estados (nomes normalizados em minúsculas)
 ESTADO_PARA_SIGLA = {
-    "alabama": "AL",
-    "alaska": "AK",
-    "arizona": "AZ",
-    "arkansas": "AR",
-    "california": "CA",
-    "colorado": "CO",
-    "connecticut": "CT",
-    "delaware": "DE",
-    "florida": "FL",
-    "georgia": "GA",
-    "hawaii": "HI",
-    "idaho": "ID",
-    "illinois": "IL",
-    "indiana": "IN",
-    "iowa": "IA",
-    "kansas": "KS",
-    "kentucky": "KY",
-    "louisiana": "LA",
-    "maine": "ME",
-    "maryland": "MD",
-    "massachusetts": "MA",
-    "michigan": "MI",
-    "minnesota": "MN",
-    "mississippi": "MS",
-    "missouri": "MO",
-    "montana": "MT",
-    "nebraska": "NE",
-    "nevada": "NV",
-    "new hampshire": "NH",
-    "new jersey": "NJ",
-    "new mexico": "NM",
-    "new york": "NY",
-    "north carolina": "NC",
-    "north dakota": "ND",
-    "ohio": "OH",
-    "oklahoma": "OK",
-    "oregon": "OR",
-    "pennsylvania": "PA",
-    "rhode island": "RI",
-    "south carolina": "SC",
-    "south dakota": "SD",
-    "tennessee": "TN",
-    "texas": "TX",
-    "utah": "UT",
-    "vermont": "VT",
-    "virginia": "VA",
-    "washington": "WA",
-    "west virginia": "WV",
-    "wisconsin": "WI",
-    "wyoming": "WY",
+    "alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR",
+    "california": "CA", "colorado": "CO", "connecticut": "CT", "delaware": "DE",
+    "florida": "FL", "georgia": "GA", "hawaii": "HI", "idaho": "ID",
+    "illinois": "IL", "indiana": "IN", "iowa": "IA", "kansas": "KS",
+    "kentucky": "KY", "louisiana": "LA", "maine": "ME", "maryland": "MD",
+    "massachusetts": "MA", "michigan": "MI", "minnesota": "MN", "mississippi": "MS",
+    "missouri": "MO", "montana": "MT", "nebraska": "NE", "nevada": "NV",
+    "new hampshire": "NH", "new jersey": "NJ", "new mexico": "NM", "new york": "NY",
+    "north carolina": "NC", "north dakota": "ND", "ohio": "OH", "oklahoma": "OK",
+    "oregon": "OR", "pennsylvania": "PA", "rhode island": "RI", "south carolina": "SC",
+    "south dakota": "SD", "tennessee": "TN", "texas": "TX", "utah": "UT",
+    "vermont": "VT", "virginia": "VA", "washington": "WA", "west virginia": "WV",
+    "wisconsin": "WI", "wyoming": "WY",
 }
 
 
@@ -77,30 +39,18 @@ def _resolver_base_crimes(formato: str) -> tuple[Path, str]:
 
     if fmt == "parquet":
         if not arq_pq.exists():
-            raise FileNotFoundError(
-                f"Base de crimes em Parquet não encontrada em '{arq_pq}'. "
-                "Rode transformar_crimes.py com --saida parquet."
-            )
+            raise FileNotFoundError(f"Base de crimes em Parquet não encontrada em '{arq_pq}'.")
         return arq_pq, "parquet"
-
     if fmt == "csv":
         if not arq_csv.exists():
-            raise FileNotFoundError(
-                f"Base de crimes em CSV não encontrada em '{arq_csv}'. "
-                "Rode transformar_crimes.py com --saida csv."
-            )
+            raise FileNotFoundError(f"Base de crimes em CSV não encontrada em '{arq_csv}'.")
         return arq_csv, "csv"
-
     if fmt == "auto":
         if arq_pq.exists():
             return arq_pq, "parquet"
         if arq_csv.exists():
             return arq_csv, "csv"
-        raise FileNotFoundError(
-            f"Base de crimes não encontrada em '{arq_pq}' nem em '{arq_csv}'. "
-            "Rode primeiro transformar_crimes.py."
-        )
-
+        raise FileNotFoundError(f"Base de crimes não encontrada em '{arq_pq}' nem em '{arq_csv}'.")
     raise ValueError(f"Formato de entrada inválido: {formato}")
 
 
@@ -113,13 +63,10 @@ def _buscar_arquivos_trends(prefixo: str, formato: str) -> tuple[list[Path], str
         if not arqs_pq:
             raise FileNotFoundError(f"Nenhum ficheiro {prefixo}*.parquet encontrado em data/raw/.")
         return arqs_pq, "parquet"
-
     if fmt == "csv":
         if not arqs_csv:
             raise FileNotFoundError(f"Nenhum ficheiro {prefixo}*.csv encontrado em data/raw/.")
         return arqs_csv, "csv"
-
-    # auto: prioriza parquet se houver, senão csv
     if arqs_pq:
         return arqs_pq, "parquet"
     if arqs_csv:
@@ -162,24 +109,115 @@ def _numero_mes_para_nome(expr_mes: pl.Expr) -> pl.Expr:
     )
 
 
-def _scan_tabela_polars(arq: Path, fmt: str) -> pl.LazyFrame:
+def _ler_df_polars(arq: Path, fmt: str) -> pl.DataFrame:
     if fmt == "parquet":
-        return pl.scan_parquet(arq)
+        return pl.read_parquet(arq)
     if fmt == "csv":
-        return pl.scan_csv(arq, infer_schema_length=10_000)
+        return pl.read_csv(arq, infer_schema_length=10_000)
     raise ValueError(f"Formato não suportado no Polars: {fmt}")
 
 
-def carregar_trends_mensal_polars(arqs_ts: list[Path], fmt_ts: str) -> pl.LazyFrame:
-    frames = [
-        _scan_tabela_polars(arq, fmt_ts).select(
+def _log_etapa(
+    etapa: str,
+    ferramenta: str,
+    modo: str,
+    formato_entrada: str,
+    formato_saida: str,
+    tam_entrada_mb: float | None,
+    tam_saida_mb: float | None,
+    linhas: int,
+    colunas: int,
+    tempo_s: float,
+    mem_mb: float,
+    detalhe: str = "",
+) -> None:
+    registrar_benchmark(
+        etapa=etapa,
+        ferramenta=ferramenta,
+        modo=modo,
+        formato_entrada=formato_entrada,
+        formato_saida=formato_saida,
+        tamanho_entrada_mb=tam_entrada_mb,
+        tamanho_saida_mb=tam_saida_mb,
+        linhas_saida=linhas,
+        colunas_saida=colunas,
+        tempo_s=tempo_s,
+        pico_mem_mb=mem_mb,
+    )
+    extra = f" | {detalhe}" if detalhe else ""
+    print(f"[{etapa}] ({ferramenta}/{modo}){extra} -> {tempo_s:.4f}s | {mem_mb:.2f} MB")
+
+
+def rodar_polars(engine: str = "auto", formato_entrada: str = "auto", formato_saida: str = "parquet") -> None:
+    PASTA_PROC.mkdir(parents=True, exist_ok=True)
+    arq_crimes, fmt_crimes = _resolver_base_crimes(formato_entrada)
+    arqs_ts, fmt_ts = _buscar_arquivos_trends("time_series_US_", formato_entrada)
+    arqs_reg, fmt_reg = _buscar_arquivos_trends("by_region_US_", formato_entrada)
+
+    # 1. Leitura crimes
+    tam_crimes_mb = tamanho_arquivo_mb(arq_crimes)
+    t0 = time.perf_counter()
+    df_crimes = _ler_df_polars(arq_crimes, fmt_crimes).with_columns(
+        pl.col("year").cast(pl.Int64),
+        pl.col("month").cast(pl.Utf8).str.strip_chars().str.to_lowercase(),
+        pl.col("state_abb").str.strip_chars().str.to_uppercase(),
+    )
+    _log_etapa(
+        "leitura_crimes", "polars", engine, fmt_crimes, "-",
+        tam_crimes_mb, None, df_crimes.height, df_crimes.width,
+        time.perf_counter() - t0, pico_memoria_mb(), f"{fmt_crimes} {tam_crimes_mb:.2f}MB"
+    )
+
+    # 2. Leitura trends time_series
+    tam_ts_mb = tamanho_arquivo_mb(arqs_ts)
+    t0 = time.perf_counter()
+    frames_ts = [
+        _ler_df_polars(arq, fmt_ts).select(
             pl.col("Time").cast(pl.Utf8).str.strip_chars().str.to_date("%Y-%m-%d", strict=False).alias("data_semana"),
             _limpar_indice_trends(pl.col("GTA 5")).alias("gta5_indice"),
         )
         for arq in arqs_ts
     ]
-    return (
-        pl.concat(frames, how="diagonal_relaxed")
+    df_ts_raw = pl.concat(frames_ts, how="diagonal_relaxed")
+    _log_etapa(
+        "leitura_trends_time_series", "polars", engine, fmt_ts, "-",
+        tam_ts_mb, None, df_ts_raw.height, df_ts_raw.width,
+        time.perf_counter() - t0, pico_memoria_mb(), f"{fmt_ts} {tam_ts_mb:.2f}MB"
+    )
+
+    # 3. Leitura trends by_region
+    tam_reg_mb = tamanho_arquivo_mb(arqs_reg)
+    t0 = time.perf_counter()
+    frames_reg = []
+    for arq in arqs_reg:
+        ano_ref = _extrair_ano_arquivo(arq)
+        col_nome = f"gta5_regiao_indice_{ano_ref}"
+        lf = (
+            _ler_df_polars(arq, fmt_reg)
+            .with_columns(
+                pl.col("Region").cast(pl.Utf8).str.strip_chars().str.to_lowercase().alias("region_norm"),
+                _limpar_indice_trends(pl.col("GTA 5")).alias(col_nome),
+            )
+            .with_columns(pl.col("region_norm").replace(ESTADO_PARA_SIGLA).alias("state_abb"))
+            .filter(pl.col("state_abb").is_in(list(ESTADO_PARA_SIGLA.values())))
+            .select("state_abb", col_nome)
+        )
+        frames_reg.append(lf)
+    df_reg_base = frames_reg[0]
+    for outro in frames_reg[1:]:
+        df_reg_base = df_reg_base.join(outro, on="state_abb", how="full", coalesce=True)
+    _log_etapa(
+        "leitura_trends_regiao", "polars", engine, fmt_reg, "-",
+        tam_reg_mb, None, df_reg_base.height, df_reg_base.width,
+        time.perf_counter() - t0, pico_memoria_mb(), f"{fmt_reg} {tam_reg_mb:.2f}MB"
+    )
+
+    # 4. Transformação / cruzamento em memória
+    rotulo_entrada = "+".join(sorted({fmt_crimes, fmt_ts, fmt_reg}))
+    tam_total_in = tamanho_arquivo_mb([arq_crimes] + arqs_ts + arqs_reg)
+    t0 = time.perf_counter()
+    mensal = (
+        df_ts_raw.lazy()
         .filter(pl.col("data_semana").is_not_null())
         .with_columns(
             pl.col("data_semana").dt.year().cast(pl.Int64).alias("year"),
@@ -192,126 +230,52 @@ def carregar_trends_mensal_polars(arqs_ts: list[Path], fmt_ts: str) -> pl.LazyFr
             pl.col("gta5_indice").max().alias("gta5_trends_max_mensal"),
         )
     )
-
-
-def carregar_trends_regiao_polars(arqs_reg: list[Path], fmt_reg: str) -> pl.LazyFrame:
-    frames = []
-    for arq in arqs_reg:
-        ano_ref = _extrair_ano_arquivo(arq)
-        col_nome = f"gta5_regiao_indice_{ano_ref}"
-        lf = (
-            _scan_tabela_polars(arq, fmt_reg)
-            .with_columns(
-                pl.col("Region")
-                .cast(pl.Utf8)
-                .str.strip_chars()
-                .str.to_lowercase()
-                .alias("region_norm"),
-                _limpar_indice_trends(pl.col("GTA 5")).alias(col_nome),
-            )
-            .with_columns(pl.col("region_norm").replace(ESTADO_PARA_SIGLA).alias("state_abb"))
-            .filter(pl.col("state_abb").is_in(list(ESTADO_PARA_SIGLA.values())))
-            .select("state_abb", col_nome)
-        )
-        frames.append(lf)
-
-    base = frames[0]
-    for outro in frames[1:]:
-        base = base.join(outro, on="state_abb", how="full", coalesce=True)
-    return base
-
-
-def plano_polars(
-    arq_crimes: Path,
-    fmt_crimes: str,
-    arqs_ts: list[Path],
-    fmt_ts: str,
-    arqs_reg: list[Path],
-    fmt_reg: str,
-) -> pl.LazyFrame:
-    crimes = _scan_tabela_polars(arq_crimes, fmt_crimes).with_columns(
-        pl.col("year").cast(pl.Int64),
-        pl.col("month").cast(pl.Utf8).str.strip_chars().str.to_lowercase(),
-        pl.col("state_abb").str.strip_chars().str.to_uppercase(),
-    )
-
-    mensal = carregar_trends_mensal_polars(arqs_ts, fmt_ts)
-    regiao = carregar_trends_regiao_polars(arqs_reg, fmt_reg)
-
-    return (
-        crimes.join(mensal, on=["year", "month"], how="left")
-        .join(regiao, on="state_abb", how="left")
+    df_final = (
+        df_crimes.lazy()
+        .join(mensal, on=["year", "month"], how="left")
+        .join(df_reg_base.lazy(), on="state_abb", how="left")
         .sort("date", "state_abb")
+        .collect(engine=engine)
+    )
+    _log_etapa(
+        "transformacao_cruzamento", "polars", engine, rotulo_entrada, "-",
+        tam_total_in, None, df_final.height, df_final.width,
+        time.perf_counter() - t0, pico_memoria_mb(), f"shape={df_final.shape}"
     )
 
-
-def _gravar_saida_polars(df: pl.DataFrame, formato_saida: str) -> list[Path]:
-    fmt = formato_saida.lower()
-    arquivos_gerados: list[Path] = []
-
-    if fmt in ("parquet", "ambos"):
+    # 5. Escrita separada por formato escolhido
+    fmt_out = formato_saida.lower()
+    if fmt_out in ("parquet", "ambos"):
         arq_pq = SAIDA_CRUZADA_SEM_EXT.with_suffix(".parquet")
-        df.write_parquet(arq_pq)
-        arquivos_gerados.append(arq_pq)
+        t0 = time.perf_counter()
+        df_final.write_parquet(arq_pq)
+        dt = time.perf_counter() - t0
+        tam_pq = tamanho_arquivo_mb(arq_pq)
+        _log_etapa(
+            "escrita_saida_parquet", "polars", engine, rotulo_entrada, "parquet",
+            tam_total_in, tam_pq, df_final.height, df_final.width,
+            dt, pico_memoria_mb(), f"parquet {tam_pq:.2f}MB"
+        )
 
-    if fmt in ("csv", "ambos"):
+    if fmt_out in ("csv", "ambos"):
         arq_csv = SAIDA_CRUZADA_SEM_EXT.with_suffix(".csv")
-        df.write_csv(arq_csv)
-        arquivos_gerados.append(arq_csv)
-
-    if not arquivos_gerados:
-        raise ValueError(f"Formato de saída inválido: {formato_saida}")
-
-    return arquivos_gerados
-
-
-def rodar_polars(engine: str = "auto", formato_entrada: str = "auto", formato_saida: str = "parquet") -> None:
-    PASTA_PROC.mkdir(parents=True, exist_ok=True)
-    arq_crimes, fmt_crimes = _resolver_base_crimes(formato_entrada)
-    arqs_ts, fmt_ts = _buscar_arquivos_trends("time_series_US_", formato_entrada)
-    arqs_reg, fmt_reg = _buscar_arquivos_trends("by_region_US_", formato_entrada)
-
-    todos_entradas = [arq_crimes] + arqs_ts + arqs_reg
-    tam_entrada_mb = tamanho_arquivo_mb(todos_entradas)
-    formatos_lidos = sorted({fmt_crimes, fmt_ts, fmt_reg})
-    rotulo_entrada = "+".join(formatos_lidos)
-
-    t0 = time.perf_counter()
-    df = plano_polars(arq_crimes, fmt_crimes, arqs_ts, fmt_ts, arqs_reg, fmt_reg).collect(engine=engine)
-    arquivos_saida = _gravar_saida_polars(df, formato_saida)
-    tempo_s = time.perf_counter() - t0
-    mem_mb = pico_memoria_mb()
-    tam_saida_mb = tamanho_arquivo_mb(arquivos_saida)
-
-    registrar_benchmark(
-        etapa="cruzamento_crimes_gtav_2012_2014",
-        ferramenta="polars",
-        modo=engine,
-        formato_entrada=rotulo_entrada,
-        formato_saida=formato_saida,
-        tamanho_entrada_mb=tam_entrada_mb,
-        tamanho_saida_mb=tam_saida_mb,
-        linhas_saida=df.height,
-        colunas_saida=df.width,
-        tempo_s=tempo_s,
-        pico_mem_mb=mem_mb,
-    )
-    print(
-        f"Polars ({engine}) [in={rotulo_entrada} {tam_entrada_mb:.2f}MB -> out={formato_saida} {tam_saida_mb:.2f}MB] "
-        f"-> {df.shape} | {tempo_s:.3f}s | {mem_mb:.0f} MB (salvo no log)"
-    )
+        t0 = time.perf_counter()
+        df_final.write_csv(arq_csv)
+        dt = time.perf_counter() - t0
+        tam_csv = tamanho_arquivo_mb(arq_csv)
+        _log_etapa(
+            "escrita_saida_csv", "polars", engine, rotulo_entrada, "csv",
+            tam_total_in, tam_csv, df_final.height, df_final.width,
+            dt, pico_memoria_mb(), f"csv {tam_csv:.2f}MB"
+        )
 
 
 def _sql_leitura_duckdb(arquivos: list[Path], fmt: str) -> str:
     lista_sql = [str(p).replace("\\", "/") for p in arquivos]
     if fmt == "parquet":
-        if len(lista_sql) == 1:
-            return f"read_parquet('{lista_sql[0]}')"
-        return f"read_parquet({lista_sql}, union_by_name=true)"
+        return f"read_parquet('{lista_sql[0]}')" if len(lista_sql) == 1 else f"read_parquet({lista_sql}, union_by_name=true)"
     if fmt == "csv":
-        if len(lista_sql) == 1:
-            return f"read_csv('{lista_sql[0]}', auto_detect=true)"
-        return f"read_csv({lista_sql}, union_by_name=true, auto_detect=true)"
+        return f"read_csv('{lista_sql[0]}', auto_detect=true)" if len(lista_sql) == 1 else f"read_csv({lista_sql}, union_by_name=true, auto_detect=true)"
     raise ValueError(f"Formato não suportado no DuckDB: {fmt}")
 
 
@@ -321,17 +285,32 @@ def rodar_duckdb(formato_entrada: str = "auto", formato_saida: str = "parquet") 
     arqs_ts, fmt_ts = _buscar_arquivos_trends("time_series_US_", formato_entrada)
     arqs_reg, fmt_reg = _buscar_arquivos_trends("by_region_US_", formato_entrada)
 
-    todos_entradas = [arq_crimes] + arqs_ts + arqs_reg
-    tam_entrada_mb = tamanho_arquivo_mb(todos_entradas)
-    formatos_lidos = sorted({fmt_crimes, fmt_ts, fmt_reg})
-    rotulo_entrada = "+".join(formatos_lidos)
+    rotulo_entrada = "+".join(sorted({fmt_crimes, fmt_ts, fmt_reg}))
+    tam_crimes_mb = tamanho_arquivo_mb(arq_crimes)
+    tam_ts_mb = tamanho_arquivo_mb(arqs_ts)
+    tam_reg_mb = tamanho_arquivo_mb(arqs_reg)
+    tam_total_in = tamanho_arquivo_mb([arq_crimes] + arqs_ts + arqs_reg)
 
     crimes_expr = _sql_leitura_duckdb([arq_crimes], fmt_crimes)
     ts_expr = _sql_leitura_duckdb(arqs_ts, fmt_ts)
 
+    con = duckdb.connect()
+
+    # Leitura/materialização inicial das fontes no DuckDB
+    t0 = time.perf_counter()
+    con.execute(f"CREATE OR REPLACE TEMP TABLE tmp_crimes AS SELECT * FROM {crimes_expr};")
+    n_c, m_c = con.execute("SELECT COUNT(*), (SELECT COUNT(*) FROM (SELECT * FROM tmp_crimes LIMIT 0)) FROM tmp_crimes").fetchone()
+    _log_etapa("leitura_crimes", "duckdb", "sql", fmt_crimes, "-", tam_crimes_mb, None, n_c, m_c, time.perf_counter() - t0, pico_memoria_mb())
+
+    t0 = time.perf_counter()
+    con.execute(f"CREATE OR REPLACE TEMP TABLE tmp_ts AS SELECT * FROM {ts_expr};")
+    n_t, m_t = con.execute("SELECT COUNT(*), (SELECT COUNT(*) FROM (SELECT * FROM tmp_ts LIMIT 0)) FROM tmp_ts").fetchone()
+    _log_etapa("leitura_trends_time_series", "duckdb", "sql", fmt_ts, "-", tam_ts_mb, None, n_t, m_t, time.perf_counter() - t0, pico_memoria_mb())
+
     ctes_regiao = []
     joins_regiao = []
     cols_regiao = []
+    t0 = time.perf_counter()
     for arq in arqs_reg:
         ano_ref = _extrair_ano_arquivo(arq)
         cte_nome = f"reg_{ano_ref}"
@@ -356,12 +335,12 @@ def rodar_duckdb(formato_entrada: str = "auto", formato_saida: str = "parquet") 
             )
             """
         )
-        joins_regiao.append(
-            f"LEFT JOIN {cte_nome} ON c.state_abb = {cte_nome}.state_abb AND {cte_nome}.state_abb IS NOT NULL"
-        )
+        joins_regiao.append(f"LEFT JOIN {cte_nome} ON c.state_abb = {cte_nome}.state_abb AND {cte_nome}.state_abb IS NOT NULL")
         cols_regiao.append(f"{cte_nome}.{col_nome}")
 
-    query_select = f"""
+    con.execute(f"CREATE OR REPLACE TEMP TABLE tmp_reg AS WITH {','.join(ctes_regiao)} SELECT * FROM reg_{_extrair_ano_arquivo(arqs_reg[0])};")
+    # Cria tabela cruzada temporária separando transformação da escrita
+    query_cruzada = f"""
         WITH
         ts_raw AS (
             SELECT
@@ -372,30 +351,21 @@ def rodar_duckdb(formato_entrada: str = "auto", formato_saida: str = "parquet") 
                     END,
                     0.0
                 ) AS gta5_indice
-            FROM {ts_expr}
+            FROM tmp_ts
         ),
         ts_mensal AS (
             SELECT
                 CAST(EXTRACT(YEAR FROM data_semana) AS BIGINT) AS year,
                 CASE EXTRACT(MONTH FROM data_semana)
-                    WHEN 1 THEN 'january'
-                    WHEN 2 THEN 'february'
-                    WHEN 3 THEN 'march'
-                    WHEN 4 THEN 'april'
-                    WHEN 5 THEN 'may'
-                    WHEN 6 THEN 'june'
-                    WHEN 7 THEN 'july'
-                    WHEN 8 THEN 'august'
-                    WHEN 9 THEN 'september'
-                    WHEN 10 THEN 'october'
-                    WHEN 11 THEN 'november'
-                    WHEN 12 THEN 'december'
+                    WHEN 1 THEN 'january' WHEN 2 THEN 'february' WHEN 3 THEN 'march'
+                    WHEN 4 THEN 'april' WHEN 5 THEN 'may' WHEN 6 THEN 'june'
+                    WHEN 7 THEN 'july' WHEN 8 THEN 'august' WHEN 9 THEN 'september'
+                    WHEN 10 THEN 'october' WHEN 11 THEN 'november' WHEN 12 THEN 'december'
                 END AS month,
                 ROUND(AVG(gta5_indice), 2) AS gta5_trends_media_mensal,
                 MAX(gta5_indice) AS gta5_trends_max_mensal
             FROM ts_raw
-            WHERE data_semana IS NOT NULL
-              AND EXTRACT(YEAR FROM data_semana) IN (2012, 2013, 2014)
+            WHERE data_semana IS NOT NULL AND EXTRACT(YEAR FROM data_semana) IN (2012, 2013, 2014)
             GROUP BY 1, 2
         ),
         {",".join(ctes_regiao)}
@@ -404,79 +374,46 @@ def rodar_duckdb(formato_entrada: str = "auto", formato_saida: str = "parquet") 
             m.gta5_trends_media_mensal,
             m.gta5_trends_max_mensal,
             {", ".join(cols_regiao)}
-        FROM {crimes_expr} AS c
+        FROM tmp_crimes AS c
         LEFT JOIN ts_mensal AS m
           ON CAST(c.year AS BIGINT) = m.year
          AND LOWER(TRIM(CAST(c.month AS VARCHAR))) = m.month
         {" ".join(joins_regiao)}
         ORDER BY c.date, c.state_abb
     """
-
-    fmt_out = formato_saida.lower()
-    arquivos_saida: list[Path] = []
+    _log_etapa("leitura_trends_regiao", "duckdb", "sql", fmt_reg, "-", tam_reg_mb, None, len(arqs_reg), 2, time.perf_counter() - t0, pico_memoria_mb())
 
     t0 = time.perf_counter()
-    con = duckdb.connect()
+    con.execute(f"CREATE OR REPLACE TEMP TABLE tmp_cruzada AS {query_cruzada};")
+    linhas = con.execute("SELECT COUNT(*) FROM tmp_cruzada").fetchone()[0]
+    colunas = len(con.execute("SELECT * FROM tmp_cruzada LIMIT 0").description)
+    _log_etapa("transformacao_cruzamento", "duckdb", "sql", rotulo_entrada, "-", tam_total_in, None, linhas, colunas, time.perf_counter() - t0, pico_memoria_mb())
 
+    fmt_out = formato_saida.lower()
     if fmt_out in ("parquet", "ambos"):
         arq_pq = SAIDA_CRUZADA_SEM_EXT.with_suffix(".parquet")
         arq_pq_sql = str(arq_pq).replace("\\", "/")
-        con.execute(f"COPY ({query_select}) TO '{arq_pq_sql}' (FORMAT PARQUET);")
-        arquivos_saida.append(arq_pq)
+        t0 = time.perf_counter()
+        con.execute(f"COPY tmp_cruzada TO '{arq_pq_sql}' (FORMAT PARQUET);")
+        dt = time.perf_counter() - t0
+        tam_pq = tamanho_arquivo_mb(arq_pq)
+        _log_etapa("escrita_saida_parquet", "duckdb", "sql", rotulo_entrada, "parquet", tam_total_in, tam_pq, linhas, colunas, dt, pico_memoria_mb(), f"parquet {tam_pq:.2f}MB")
 
     if fmt_out in ("csv", "ambos"):
         arq_csv = SAIDA_CRUZADA_SEM_EXT.with_suffix(".csv")
         arq_csv_sql = str(arq_csv).replace("\\", "/")
-        con.execute(f"COPY ({query_select}) TO '{arq_csv_sql}' (FORMAT CSV, HEADER TRUE);")
-        arquivos_saida.append(arq_csv)
-
-    if not arquivos_saida:
-        raise ValueError(f"Formato de saída inválido: {formato_saida}")
-
-    amostra_sql = _sql_leitura_duckdb([arquivos_saida[0]], "parquet" if arquivos_saida[0].suffix == ".parquet" else "csv")
-    linhas = con.execute(f"SELECT COUNT(*) FROM {amostra_sql}").fetchone()[0]
-    colunas = len(con.execute(f"SELECT * FROM {amostra_sql} LIMIT 0").description)
-
-    tempo_s = time.perf_counter() - t0
-    mem_mb = pico_memoria_mb()
-    tam_saida_mb = tamanho_arquivo_mb(arquivos_saida)
-
-    registrar_benchmark(
-        etapa="cruzamento_crimes_gtav_2012_2014",
-        ferramenta="duckdb",
-        modo="sql",
-        formato_entrada=rotulo_entrada,
-        formato_saida=formato_saida,
-        tamanho_entrada_mb=tam_entrada_mb,
-        tamanho_saida_mb=tam_saida_mb,
-        linhas_saida=linhas,
-        colunas_saida=colunas,
-        tempo_s=tempo_s,
-        pico_mem_mb=mem_mb,
-    )
-    print(
-        f"DuckDB [in={rotulo_entrada} {tam_entrada_mb:.2f}MB -> out={formato_saida} {tam_saida_mb:.2f}MB] "
-        f"-> ({linhas}, {colunas}) | {tempo_s:.3f}s | {mem_mb:.0f} MB (salvo no log)"
-    )
+        t0 = time.perf_counter()
+        con.execute(f"COPY tmp_cruzada TO '{arq_csv_sql}' (FORMAT CSV, HEADER TRUE);")
+        dt = time.perf_counter() - t0
+        tam_csv = tamanho_arquivo_mb(arq_csv)
+        _log_etapa("escrita_saida_csv", "duckdb", "sql", rotulo_entrada, "csv", tam_total_in, tam_csv, linhas, colunas, dt, pico_memoria_mb(), f"csv {tam_csv:.2f}MB")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Cruza crimes mensais por estado (2012-2014) com Google Trends GTA 5."
-    )
+    parser = argparse.ArgumentParser(description="Cruza crimes mensais por estado (2012-2014) com Google Trends GTA 5.")
     parser.add_argument("modo", choices=["polars", "streaming", "duckdb"])
-    parser.add_argument(
-        "--entrada",
-        choices=["auto", "parquet", "csv"],
-        default="auto",
-        help="Formato de entrada (auto, parquet ou csv).",
-    )
-    parser.add_argument(
-        "--saida",
-        choices=["parquet", "csv", "ambos"],
-        default="parquet",
-        help="Formato de saída (parquet, csv ou ambos).",
-    )
+    parser.add_argument("--entrada", choices=["auto", "parquet", "csv"], default="auto")
+    parser.add_argument("--saida", choices=["parquet", "csv", "ambos"], default="parquet")
     args = parser.parse_args()
 
     if args.modo == "polars":
