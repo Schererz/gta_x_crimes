@@ -1,12 +1,11 @@
 from datetime import datetime, timezone
 from pathlib import Path
-import time
 
 import polars as pl
 import psutil
 
 RAIZ = Path(__file__).resolve().parent.parent
-LOG_BENCH = RAIZ / "data" / "processed" / "historico_benchmarks.parquet"
+LOG_BENCH_CSV = RAIZ / "data" / "processed" / "historico_benchmarks.csv"
 
 
 def pico_memoria_mb() -> float:
@@ -23,7 +22,7 @@ def registrar_benchmark(
     colunas_saida: int,
     tempo_s: float,
     pico_mem_mb: float,
-    caminho_log: Path = LOG_BENCH,
+    caminho_log: Path = LOG_BENCH_CSV,
 ) -> pl.DataFrame:
     caminho_log.parent.mkdir(parents=True, exist_ok=True)
 
@@ -42,10 +41,10 @@ def registrar_benchmark(
     )
 
     if caminho_log.exists():
-        df_hist = pl.read_parquet(caminho_log)
+        df_hist = pl.read_csv(caminho_log)
         df_total = pl.concat([df_hist, nova_linha], how="diagonal_relaxed")
     else:
         df_total = nova_linha
 
-    df_total.write_parquet(caminho_log)
-    return df_total 
+    df_total.write_csv(caminho_log)
+    return df_total

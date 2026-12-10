@@ -1,11 +1,11 @@
 import argparse
 import time
 from pathlib import Path
-from bench_utils import pico_memoria_mb, registrar_benchmark
 
 import duckdb
 import polars as pl
-import psutil
+
+from bench_utils import pico_memoria_mb, registrar_benchmark
 
 RAIZ = Path(__file__).resolve().parent.parent
 PASTA_RAW = RAIZ / "data" / "raw"
@@ -18,9 +18,7 @@ ARQUIVOS_CRIMES = [
 ]
 
 SAIDA_PARQUET = PASTA_PROC / "crimes_mensal_estado_2012_2014.parquet"
-SAIDA_CSV = PASTA_PROC / "crimes_mensal_estado_2012_2014.csv"
-
-FORA_ESCOPO_ESTADOS = ["CZ", "DC", "GU", "NA", "PR"] 
+FORA_ESCOPO_ESTADOS = ["CZ", "DC", "GU", "NA", "PR"]
 
 COLUNAS_CRIME = [
     "actual_index_total",
@@ -33,11 +31,6 @@ COLUNAS_CRIME = [
     "actual_motor_vehicle_theft_total",
     "actual_theft_total",
 ]
-
-
-def pico_memoria_mb() -> float:
-    info = psutil.Process().memory_info()
-    return getattr(info, "peak_wset", info.rss) / 1e6
 
 
 def plano_polars() -> pl.LazyFrame:
@@ -65,7 +58,7 @@ def plano_polars() -> pl.LazyFrame:
     )
 
 
-def rodar_polars(engine: str) -> None:
+def rodar_polars(engine: str = "auto") -> None:
     PASTA_PROC.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
     df = plano_polars().collect(engine=engine)
@@ -83,13 +76,13 @@ def rodar_polars(engine: str) -> None:
         tempo_s=tempo_s,
         pico_mem_mb=mem_mb,
     )
-    print(f"Polars ({engine}) -> {df.shape} | {tempo_s:.3f}s | {mem_mb:.0f} MB (salvo no log)")
+    print(f"Polars ({engine}) -> {df.shape} | {tempo_s:.3f}s | {mem_mb:.0f} MB (log em .csv)")
 
 
 def rodar_duckdb() -> None:
     PASTA_PROC.mkdir(parents=True, exist_ok=True)
     arquivos_sql = [str(p).replace("\\", "/") for p in ARQUIVOS_CRIMES]
-    saida_sql = str(SAIDA_PARQUET).replace("\\", "/")
+    saida_parquet_sql = str(SAIDA_PARQUET).replace("\\", "/")
     somas_sql = ",\n            ".join(
         f"COALESCE(SUM(CAST({c} AS BIGINT)), 0) AS {c}" for c in COLUNAS_CRIME
     )
@@ -113,10 +106,10 @@ def rodar_duckdb() -> None:
               AND UPPER(TRIM(state_abb)) NOT IN ('CZ', 'DC', 'GU', 'NA', 'PR')
             GROUP BY date, year, month, UPPER(TRIM(state_abb)), LOWER(TRIM(state))
             ORDER BY date, state_abb
-        ) TO '{saida_sql}' (FORMAT PARQUET);
+        ) TO '{saida_parquet_sql}' (FORMAT PARQUET);
         """
     )
-    linhas = con.execute(f"SELECT COUNT(*) FROM read_parquet('{saida_sql}')").fetchone()[0]
+    linhas = con.execute(f"SELECT COUNT(*) FROM read_parquet('{saida_parquet_sql}')").fetchone()[0]
     tempo_s = time.perf_counter() - t0
     mem_mb = pico_memoria_mb()
     colunas = 6 + len(COLUNAS_CRIME)
@@ -131,10 +124,13 @@ def rodar_duckdb() -> None:
         tempo_s=tempo_s,
         pico_mem_mb=mem_mb,
     )
-    print(f"DuckDB -> ({linhas}, {colunas}) | {tempo_s:.3f}s | {mem_mb:.0f} MB (salvo no log)")
+    print(f"DuckDB -> ({linhas}, {colunas}) | {tempo_s:.3f}s | {mem_mb:.0f} MB (log em .csv)")
+
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Transformação e benchmark de crimes EUA (2012-2014).")
+    parser = argparse.ArgumentParser(
+        description="Transformação e benchmark de crimes EUA (2012-2014, 50 estados)."
+    )
     parser.add_argument("modo", choices=["polars", "streaming", "duckdb"])
     args = parser.parse_args()
 
