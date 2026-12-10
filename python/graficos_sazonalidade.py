@@ -14,18 +14,9 @@ PASTA_FIG = RAIZ / "outputs" / "graficos"
 BASE_CRUZADO_SEM_EXT = PASTA_PROC / "crimes_gtav_mensal_estado_2012_2014"
 
 ORDEM_MESES = {
-    "january": 1,
-    "february": 2,
-    "march": 3,
-    "april": 4,
-    "may": 5,
-    "june": 6,
-    "july": 7,
-    "august": 8,
-    "september": 9,
-    "october": 10,
-    "november": 11,
-    "december": 12,
+    "january": 1, "february": 2, "march": 3, "april": 4,
+    "may": 5, "june": 6, "july": 7, "august": 8,
+    "september": 9, "october": 10, "november": 11, "december": 12,
 }
 
 ROTULOS_12_MESES = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"]
@@ -40,21 +31,16 @@ def _resolver_base_cruzada(formato: str) -> tuple[Path, str]:
         if not arq_pq.exists():
             raise FileNotFoundError(f"Arquivo Parquet não encontrado: {arq_pq}")
         return arq_pq, "parquet"
-
     if fmt == "csv":
         if not arq_csv.exists():
             raise FileNotFoundError(f"Arquivo CSV não encontrado: {arq_csv}")
         return arq_csv, "csv"
-
     if fmt == "auto":
         if arq_pq.exists():
             return arq_pq, "parquet"
         if arq_csv.exists():
             return arq_csv, "csv"
-        raise FileNotFoundError(
-            f"Base cruzada não encontrada em '{arq_pq}' nem em '{arq_csv}'."
-        )
-
+        raise FileNotFoundError(f"Base cruzada não encontrada em '{arq_pq}' nem em '{arq_csv}'.")
     raise ValueError(f"Formato inválido: {formato}")
 
 
@@ -62,21 +48,31 @@ def preparar_mensal_us(formato: str = "auto") -> pl.DataFrame:
     arq, fmt_real = _resolver_base_cruzada(formato)
     tam_mb = tamanho_arquivo_mb(arq)
 
+    # 1. Leitura
     t0 = time.perf_counter()
-    if fmt_real == "parquet":
-        df_lido = pl.read_parquet(arq)
-    else:
-        df_lido = pl.read_csv(arq, infer_schema_length=10_000)
+    df_lido = pl.read_parquet(arq) if fmt_real == "parquet" else pl.read_csv(arq, infer_schema_length=10_000)
+    dt_read = time.perf_counter() - t0
+    mem_read = pico_memoria_mb()
+    registrar_benchmark(
+        etapa="leitura_sazonalidade_us",
+        ferramenta="polars",
+        modo="read",
+        formato_entrada=fmt_real,
+        formato_saida="-",
+        tamanho_entrada_mb=tam_mb,
+        tamanho_saida_mb=None,
+        linhas_saida=df_lido.height,
+        colunas_saida=df_lido.width,
+        tempo_s=dt_read,
+        pico_mem_mb=mem_read,
+    )
+    print(f"[leitura_sazonalidade_us] ({fmt_real} | {tam_mb:.2f} MB) -> {dt_read:.4f}s | {mem_read:.2f} MB")
 
+    # 2. Agregação mensal
+    t0 = time.perf_counter()
     df = (
         df_lido.with_columns(
-            pl.col("month")
-            .cast(pl.Utf8)
-            .str.strip_chars()
-            .str.to_lowercase()
-            .replace(ORDEM_MESES)
-            .cast(pl.Int64)
-            .alias("mes_num"),
+            pl.col("month").cast(pl.Utf8).str.strip_chars().str.to_lowercase().replace(ORDEM_MESES).cast(pl.Int64).alias("mes_num"),
             pl.col("year").cast(pl.Int64),
         )
         .filter(pl.col("year").is_in([2012, 2013, 2014]) & pl.col("mes_num").is_between(1, 12))
@@ -90,27 +86,22 @@ def preparar_mensal_us(formato: str = "auto") -> pl.DataFrame:
         )
         .sort("year", "mes_num")
     )
-
-    tempo_s = time.perf_counter() - t0
-    mem_mb = pico_memoria_mb()
-
+    dt_proc = time.perf_counter() - t0
+    mem_proc = pico_memoria_mb()
     registrar_benchmark(
-        etapa="leitura_sazonalidade_us",
+        etapa="processamento_sazonalidade_us",
         ferramenta="polars",
-        modo="read",
-        formato_entrada=fmt_real,
+        modo="agg",
+        formato_entrada="-",
         formato_saida="-",
-        tamanho_entrada_mb=tam_mb,
+        tamanho_entrada_mb=None,
         tamanho_saida_mb=None,
         linhas_saida=mensal.height,
         colunas_saida=mensal.width,
-        tempo_s=tempo_s,
-        pico_mem_mb=mem_mb,
+        tempo_s=dt_proc,
+        pico_mem_mb=mem_proc,
     )
-    print(
-        f"Leitura [{fmt_real} | {tam_mb:.2f} MB] -> {mensal.shape} "
-        f"| {tempo_s:.4f}s | {mem_mb:.2f} MB (salvo no log)"
-    )
+    print(f"[processamento_sazonalidade_us] -> {dt_proc:.4f}s | {mem_proc:.2f} MB")
     return mensal
 
 
@@ -136,14 +127,7 @@ def plotar_tres_anos_separados(mensal: pl.DataFrame) -> None:
             handles_extra = []
 
         ax2 = ax1.twinx()
-        l2 = ax2.plot(
-            x,
-            trends,
-            marker="s",
-            linewidth=2,
-            color="#ff7f0e",
-            label=f"Trends GTA 5 ({ano})",
-        )
+        l2 = ax2.plot(x, trends, marker="s", linewidth=2, color="#ff7f0e", label=f"Trends GTA 5 ({ano})")
         ax2.set_ylabel("Índice Google Trends (0–100)", color="#ff7f0e")
         ax2.tick_params(axis="y", labelcolor="#ff7f0e")
 
@@ -181,27 +165,11 @@ def plotar_sobreposto_6_linhas(mensal: pl.DataFrame) -> None:
         x = sub["mes_num"].to_list()
 
         cor_c, estilo_c, marc_c = estilos_crimes[ano]
-        lc = ax1.plot(
-            x,
-            sub["crimes_total_us"].to_list(),
-            color=cor_c,
-            linestyle=estilo_c,
-            marker=marc_c,
-            linewidth=2,
-            label=f"Crimes {ano}",
-        )
+        lc = ax1.plot(x, sub["crimes_total_us"].to_list(), color=cor_c, linestyle=estilo_c, marker=marc_c, linewidth=2, label=f"Crimes {ano}")
         linhas_crimes.extend(lc)
 
         cor_t, estilo_t, marc_t = estilos_trends[ano]
-        lt = ax2.plot(
-            x,
-            sub["gta5_media"].to_list(),
-            color=cor_t,
-            linestyle=estilo_t,
-            marker=marc_t,
-            linewidth=2,
-            label=f"Trends GTA 5 {ano}",
-        )
+        lt = ax2.plot(x, sub["gta5_media"].to_list(), color=cor_t, linestyle=estilo_t, marker=marc_t, linewidth=2, label=f"Trends GTA 5 {ano}")
         linhas_trends.extend(lt)
 
     ax1.set_xticks(range(1, 13))
@@ -223,17 +191,8 @@ def plotar_sobreposto_6_linhas(mensal: pl.DataFrame) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Gera gráficos de sazonalidade escolhendo o formato da base cruzada (parquet/csv)."
-    )
-    parser.add_argument(
-        "--formato",
-        "--entrada",
-        dest="formato",
-        choices=["auto", "parquet", "csv"],
-        default="auto",
-        help="Formato de leitura da tabela cruzada (padrão: auto).",
-    )
+    parser = argparse.ArgumentParser(description="Gera gráficos de sazonalidade escolhendo o formato da base cruzada (parquet/csv).")
+    parser.add_argument("--formato", "--entrada", dest="formato", choices=["auto", "parquet", "csv"], default="auto")
     return parser.parse_args()
 
 
@@ -247,4 +206,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main() 
+    main()
