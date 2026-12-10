@@ -1,13 +1,17 @@
+import argparse
+import time
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import polars as pl
 
+from bench_utils import pico_memoria_mb, registrar_benchmark, tamanho_arquivo_mb
+
 RAIZ = Path(__file__).resolve().parent.parent
 PASTA_PROC = RAIZ / "data" / "processed"
 PASTA_FIG = RAIZ / "outputs" / "graficos"
 
-ARQ_CRUZADO = PASTA_PROC / "crimes_gtav_mensal_estado_2012_2014.parquet"
+BASE_CRUZADO_SEM_EXT = PASTA_PROC / "crimes_gtav_mensal_estado_2012_2014"
 ARQ_BENCH = PASTA_PROC / "historico_benchmarks.csv"
 
 ORDEM_MESES = {
@@ -26,23 +30,102 @@ ORDEM_MESES = {
 }
 
 
+def _resolver_base_cruzada(formato: str) -> tuple[Path, str]:
+    fmt = formato.lower()
+    arq_pq = BASE_CRUZADO_SEM_EXT.with_suffix(".parquet")
+    arq_csv = BASE_CRUZADO_SEM_EXT.with_suffix(".csv")
+
+    if fmt == "parquet":
+        if not arq_pq.exists():
+            raise FileNotFoundError(f"Arquivo Parquet não encontrado: {arq_pq}")
+        return arq_pq, "parquet"
+
+    if fmt == "csv":
+        if not arq_csv.exists():
+            raise FileNotFoundError(f"Arquivo CSV não encontrado: {arq_csv}")
+        return arq_csv, "csv"
+
+    if fmt == "auto":
+        if arq_pq.exists():
+            return arq_pq, "parquet"
+        if arq_csv.exists():
+            return arq_csv, "csv"
+        raise FileNotFoundError(
+            f"Base cruzada não encontrada em '{arq_pq}' nem em '{arq_csv}'."
+        )
+
+    raise ValueError(f"Formato inválido: {formato}")
+
+
+def _ler_base_cruzada_com_bench(formato: str, etapa_leitura: str) -> pl.DataFrame:
+    arq, fmt_real = _resolver_base_cruzada(formato)
+    tam_mb = tamanho_arquivo_mb(arq)
+
+    t0 = time.perf_counter()
+    if fmt_real == "parquet":
+        df = pl.read_parquet(arq)
+    else:
+        df = pl.read_csv(arq, infer_schema_length=10_000)
+    tempo_s = time.perf_counter() - t0
+    mem_mb = pico_memoria_mb()
+
+    registrar_benchmark(
+        etapa=etapa_leitura,
+        ferramenta="polars",
+        modo="read",
+        formato_entrada=fmt_real,
+        formato_saida="-",
+        tamanho_entrada_mb=tam_mb,
+        tamanho_saida_mb=None,
+        linhas_saida=df.height,
+        colunas_saida=df.width,
+        tempo_s=tempo_s,
+        pico_mem_mb=mem_mb,
+    )
+    print(
+        f"Leitura [{etapa_leitura} | {fmt_real} | {tam_mb:.2f} MB] "
+        f"-> {df.shape} | {tempo_s:.4f}s | {mem_mb:.2f} MB (salvo no log)"
+    )
+    return df
+
+
 def plotar_benchmarks() -> None:
     if not ARQ_BENCH.exists():
         print("historico_benchmarks.csv não encontrado.")
         return
 
+    tam_bench_mb = tamanho_arquivo_mb(ARQ_BENCH)
+    t0 = time.perf_counter()
     df = pl.read_csv(ARQ_BENCH).with_columns(
         (pl.col("ferramenta") + " (" + pl.col("modo") + ")").alias("config")
     )
+    tempo_leitura_s = time.perf_counter() - t0
+    mem_leitura_mb = pico_memoria_mb()
 
-    resumo = (
-        df.group_by("etapa", "config")
-        .agg(
-            pl.col("tempo_s").mean().alias("tempo_medio_s"),
-            pl.col("pico_mem_mb").mean().alias("mem_media_mb"),
-        )
-        .sort("etapa", "config")
+    registrar_benchmark(
+        etapa="leitura_historico_benchmarks",
+        ferramenta="polars",
+        modo="read_csv",
+        formato_entrada="csv",
+        formato_saida="-",
+        tamanho_entrada_mb=tam_bench_mb,
+        tamanho_saida_mb=None,
+        linhas_saida=df.height,
+        colunas_saida=df.width,
+        tempo_s=tempo_leitura_s,
+        pico_mem_mb=mem_leitura_mb,
     )
+
+    aggs = [
+        pl.col("tempo_s").mean().alias("tempo_medio_s"),
+        pl.col("pico_mem_mb").mean().alias("mem_media_mb"),
+    ]
+    if "tamanho_entrada_mb" in df.columns:
+        aggs.append(pl.col("tamanho_entrada_mb").mean().alias("tam_entrada_medio_mb"))
+    if "tamanho_saida_mb" in df.columns:
+        aggs.append(pl.col("tamanho_saida_mb").mean().alias("tam_saida_medio_mb"))
+
+    resumo = df.group_by("etapa", "config").agg(aggs).sort("etapa", "config")
     print("\n=== RESUMO BENCHMARKS (MÉDIA) ===")
     print(resumo)
 
@@ -69,10 +152,18 @@ def plotar_benchmarks() -> None:
     plt.close()
 
 
-def plotar_serie_temporal_us() -> None:
+def plotar_serie_temporal_us(formato: str) -> None:
     df = (
-        pl.read_parquet(ARQ_CRUZADO)
-        .with_columns(pl.col("month").str.to_lowercase().replace(ORDEM_MESES).cast(pl.Int64).alias("mes_num"))
+        _ler_base_cruzada_com_bench(formato, "leitura_serie_temporal_us")
+        .with_columns(
+            pl.col("month")
+            .cast(pl.Utf8)
+            .str.strip_chars()
+            .str.to_lowercase()
+            .replace(ORDEM_MESES)
+            .cast(pl.Int64)
+            .alias("mes_num")
+        )
         .sort("year", "mes_num", "state_abb")
     )
 
@@ -89,7 +180,6 @@ def plotar_serie_temporal_us() -> None:
         .with_row_index("idx_mes")
     )
 
-    # Marca setembro de 2013 (lançamento do GTA V)
     lancamento_idx = mensal_us.filter((pl.col("year") == 2013) & (pl.col("mes_num") == 9))["idx_mes"].to_list()
     rotulos = [f"{r['year']}-{r['mes_num']:02d}" for r in mensal_us.iter_rows(named=True)]
     x = mensal_us["idx_mes"].to_list()
@@ -119,10 +209,18 @@ def plotar_serie_temporal_us() -> None:
     plt.close()
 
 
-def resumo_antes_depois() -> None:
+def resumo_antes_depois(formato: str) -> None:
     df = (
-        pl.read_parquet(ARQ_CRUZADO)
-        .with_columns(pl.col("month").str.to_lowercase().replace(ORDEM_MESES).cast(pl.Int64).alias("mes_num"))
+        _ler_base_cruzada_com_bench(formato, "leitura_resumo_antes_depois")
+        .with_columns(
+            pl.col("month")
+            .cast(pl.Utf8)
+            .str.strip_chars()
+            .str.to_lowercase()
+            .replace(ORDEM_MESES)
+            .cast(pl.Int64)
+            .alias("mes_num")
+        )
         .with_columns(
             pl.when((pl.col("year") < 2013) | ((pl.col("year") == 2013) & (pl.col("mes_num") < 9)))
             .then(pl.lit("pre_lancamento (<2013-09)"))
@@ -152,11 +250,27 @@ def resumo_antes_depois() -> None:
     print(f"\nCorrelação linear mensal (US, n={mensal_us.height}): {corr:.4f}")
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Gera gráficos e resumos escolhendo o formato da base cruzada (parquet/csv)."
+    )
+    parser.add_argument(
+        "--formato",
+        "--entrada",
+        dest="formato",
+        choices=["auto", "parquet", "csv"],
+        default="auto",
+        help="Formato de leitura da tabela cruzada (padrão: auto).",
+    )
+    return parser.parse_args()
+
+
 def main() -> None:
+    args = parse_args()
     PASTA_FIG.mkdir(parents=True, exist_ok=True)
     plotar_benchmarks()
-    plotar_serie_temporal_us()
-    resumo_antes_depois()
+    plotar_serie_temporal_us(args.formato)
+    resumo_antes_depois(args.formato)
     print(f"\nGráficos salvos em: {PASTA_FIG}")
 
 
