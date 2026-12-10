@@ -13,7 +13,6 @@ PASTA_FIG = RAIZ / "outputs" / "graficos" / "por_crime_4_linhas"
 
 BASE_CRUZADO_SEM_EXT = PASTA_PROC / "crimes_gtav_mensal_estado_2012_2014"
 
-# Escolha qual ano do Google Trends GTA 5 aparece no gráfico (2012, 2013 ou 2014)
 ANO_GTA_PADRAO = 2014
 ANOS_DISPONIVEIS = [2012, 2013, 2014]
 
@@ -26,18 +25,9 @@ CRIMES_ESCOLHIDOS = {
 }
 
 ORDEM_MESES = {
-    "january": 1,
-    "february": 2,
-    "march": 3,
-    "april": 4,
-    "may": 5,
-    "june": 6,
-    "july": 7,
-    "august": 8,
-    "september": 9,
-    "october": 10,
-    "november": 11,
-    "december": 12,
+    "january": 1, "february": 2, "march": 3, "april": 4,
+    "may": 5, "june": 6, "july": 7, "august": 8,
+    "september": 9, "october": 10, "november": 11, "december": 12,
 }
 
 ROTULOS_12_MESES = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"]
@@ -52,21 +42,16 @@ def _resolver_base_cruzada(formato: str) -> tuple[Path, str]:
         if not arq_pq.exists():
             raise FileNotFoundError(f"Arquivo Parquet não encontrado: {arq_pq}")
         return arq_pq, "parquet"
-
     if fmt == "csv":
         if not arq_csv.exists():
             raise FileNotFoundError(f"Arquivo CSV não encontrado: {arq_csv}")
         return arq_csv, "csv"
-
     if fmt == "auto":
         if arq_pq.exists():
             return arq_pq, "parquet"
         if arq_csv.exists():
             return arq_csv, "csv"
-        raise FileNotFoundError(
-            f"Base cruzada não encontrada em '{arq_pq}' nem em '{arq_csv}'."
-        )
-
+        raise FileNotFoundError(f"Base cruzada não encontrada em '{arq_pq}' nem em '{arq_csv}'.")
     raise ValueError(f"Formato inválido: {formato}")
 
 
@@ -74,45 +59,53 @@ def _carregar_base_cruzada(formato: str, ano_gta: int) -> pl.DataFrame:
     arq, fmt_real = _resolver_base_cruzada(formato)
     tam_mb = tamanho_arquivo_mb(arq)
 
+    # 1. Leitura
     t0 = time.perf_counter()
-    if fmt_real == "parquet":
-        df_lido = pl.read_parquet(arq)
-    else:
-        df_lido = pl.read_csv(arq, infer_schema_length=10_000)
-
-    df_tratado = (
-        df_lido.with_columns(
-            pl.col("month")
-            .cast(pl.Utf8)
-            .str.strip_chars()
-            .str.to_lowercase()
-            .replace(ORDEM_MESES)
-            .cast(pl.Int64)
-            .alias("mes_num"),
-            pl.col("year").cast(pl.Int64),
-        )
-        .filter(pl.col("year").is_in(ANOS_DISPONIVEIS) & pl.col("mes_num").is_between(1, 12))
-    )
-    tempo_s = time.perf_counter() - t0
-    mem_mb = pico_memoria_mb()
-
+    df_lido = pl.read_parquet(arq) if fmt_real == "parquet" else pl.read_csv(arq, infer_schema_length=10_000)
+    dt_read = time.perf_counter() - t0
+    mem_read = pico_memoria_mb()
+    etapa_read = f"leitura_graficos_por_crime_gta_{ano_gta}"
     registrar_benchmark(
-        etapa=f"leitura_graficos_por_crime_gta_{ano_gta}",
+        etapa=etapa_read,
         ferramenta="polars",
         modo="read",
         formato_entrada=fmt_real,
         formato_saida="-",
         tamanho_entrada_mb=tam_mb,
         tamanho_saida_mb=None,
+        linhas_saida=df_lido.height,
+        colunas_saida=df_lido.width,
+        tempo_s=dt_read,
+        pico_mem_mb=mem_read,
+    )
+    print(f"[{etapa_read}] ({fmt_real} | {tam_mb:.2f} MB) -> {dt_read:.4f}s | {mem_read:.2f} MB")
+
+    # 2. Preparação / filtro
+    t0 = time.perf_counter()
+    df_tratado = (
+        df_lido.with_columns(
+            pl.col("month").cast(pl.Utf8).str.strip_chars().str.to_lowercase().replace(ORDEM_MESES).cast(pl.Int64).alias("mes_num"),
+            pl.col("year").cast(pl.Int64),
+        )
+        .filter(pl.col("year").is_in(ANOS_DISPONIVEIS) & pl.col("mes_num").is_between(1, 12))
+    )
+    dt_proc = time.perf_counter() - t0
+    mem_proc = pico_memoria_mb()
+    etapa_proc = f"processamento_graficos_por_crime_gta_{ano_gta}"
+    registrar_benchmark(
+        etapa=etapa_proc,
+        ferramenta="polars",
+        modo="filter",
+        formato_entrada="-",
+        formato_saida="-",
+        tamanho_entrada_mb=None,
+        tamanho_saida_mb=None,
         linhas_saida=df_tratado.height,
         colunas_saida=df_tratado.width,
-        tempo_s=tempo_s,
-        pico_mem_mb=mem_mb,
+        tempo_s=dt_proc,
+        pico_mem_mb=mem_proc,
     )
-    print(
-        f"Leitura [{fmt_real} | {tam_mb:.2f} MB] -> {df_tratado.shape} "
-        f"| {tempo_s:.4f}s | {mem_mb:.2f} MB (salvo no log)"
-    )
+    print(f"[{etapa_proc}] -> {dt_proc:.4f}s | {mem_proc:.2f} MB")
     return df_tratado
 
 
@@ -182,36 +175,18 @@ def plotar_crime_4_linhas(df_base: pl.DataFrame, col_crime: str, titulo_crime: s
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Gera gráficos de 4 linhas por crime escolhendo o ano da curva do GTA 5 e o formato de entrada."
-    )
-    parser.add_argument(
-        "--ano-gta",
-        type=int,
-        choices=ANOS_DISPONIVEIS,
-        default=ANO_GTA_PADRAO,
-        help="Ano do Google Trends GTA 5 a exibir (2012, 2013 ou 2014).",
-    )
-    parser.add_argument(
-        "--formato",
-        "--entrada",
-        dest="formato",
-        choices=["auto", "parquet", "csv"],
-        default="auto",
-        help="Formato de leitura da base cruzada (padrão: auto).",
-    )
+    parser = argparse.ArgumentParser(description="Gera gráficos de 4 linhas por crime escolhendo o ano da curva do GTA 5 e o formato de entrada.")
+    parser.add_argument("--ano-gta", type=int, choices=ANOS_DISPONIVEIS, default=ANO_GTA_PADRAO)
+    parser.add_argument("--formato", "--entrada", dest="formato", choices=["auto", "parquet", "csv"], default="auto")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     PASTA_FIG.mkdir(parents=True, exist_ok=True)
-
     df_base = _carregar_base_cruzada(args.formato, args.ano_gta)
-
     for col_crime, titulo in CRIMES_ESCOLHIDOS.items():
         plotar_crime_4_linhas(df_base, col_crime, titulo, args.ano_gta)
-
     print(f"Gráficos (GTA {args.ano_gta}) salvos em: {PASTA_FIG}")
 
 
