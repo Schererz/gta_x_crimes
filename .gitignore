@@ -1,0 +1,20 @@
+# Ambiente virtual e caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+
+# Dados pesados (brutos e intermediários/processados)
+data/raw/*
+data/processed/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+*.csv
+*.parquet
+
+# Arquivos locais / editores
+.env
+.DS_Store
