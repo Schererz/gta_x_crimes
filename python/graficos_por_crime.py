@@ -1,14 +1,17 @@
 import argparse
+import time
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import polars as pl
 
+from bench_utils import pico_memoria_mb, registrar_benchmark, tamanho_arquivo_mb
+
 RAIZ = Path(__file__).resolve().parent.parent
 PASTA_PROC = RAIZ / "data" / "processed"
 PASTA_FIG = RAIZ / "outputs" / "graficos" / "por_crime_4_linhas"
 
-ARQ_CRUZADO = PASTA_PROC / "crimes_gtav_mensal_estado_2012_2014.parquet"
+BASE_CRUZADO_SEM_EXT = PASTA_PROC / "crimes_gtav_mensal_estado_2012_2014"
 
 # Escolha qual ano do Google Trends GTA 5 aparece no gráfico (2012, 2013 ou 2014)
 ANO_GTA_PADRAO = 2014
@@ -38,6 +41,79 @@ ORDEM_MESES = {
 }
 
 ROTULOS_12_MESES = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"]
+
+
+def _resolver_base_cruzada(formato: str) -> tuple[Path, str]:
+    fmt = formato.lower()
+    arq_pq = BASE_CRUZADO_SEM_EXT.with_suffix(".parquet")
+    arq_csv = BASE_CRUZADO_SEM_EXT.with_suffix(".csv")
+
+    if fmt == "parquet":
+        if not arq_pq.exists():
+            raise FileNotFoundError(f"Arquivo Parquet não encontrado: {arq_pq}")
+        return arq_pq, "parquet"
+
+    if fmt == "csv":
+        if not arq_csv.exists():
+            raise FileNotFoundError(f"Arquivo CSV não encontrado: {arq_csv}")
+        return arq_csv, "csv"
+
+    if fmt == "auto":
+        if arq_pq.exists():
+            return arq_pq, "parquet"
+        if arq_csv.exists():
+            return arq_csv, "csv"
+        raise FileNotFoundError(
+            f"Base cruzada não encontrada em '{arq_pq}' nem em '{arq_csv}'."
+        )
+
+    raise ValueError(f"Formato inválido: {formato}")
+
+
+def _carregar_base_cruzada(formato: str, ano_gta: int) -> pl.DataFrame:
+    arq, fmt_real = _resolver_base_cruzada(formato)
+    tam_mb = tamanho_arquivo_mb(arq)
+
+    t0 = time.perf_counter()
+    if fmt_real == "parquet":
+        df_lido = pl.read_parquet(arq)
+    else:
+        df_lido = pl.read_csv(arq, infer_schema_length=10_000)
+
+    df_tratado = (
+        df_lido.with_columns(
+            pl.col("month")
+            .cast(pl.Utf8)
+            .str.strip_chars()
+            .str.to_lowercase()
+            .replace(ORDEM_MESES)
+            .cast(pl.Int64)
+            .alias("mes_num"),
+            pl.col("year").cast(pl.Int64),
+        )
+        .filter(pl.col("year").is_in(ANOS_DISPONIVEIS) & pl.col("mes_num").is_between(1, 12))
+    )
+    tempo_s = time.perf_counter() - t0
+    mem_mb = pico_memoria_mb()
+
+    registrar_benchmark(
+        etapa=f"leitura_graficos_por_crime_gta_{ano_gta}",
+        ferramenta="polars",
+        modo="read",
+        formato_entrada=fmt_real,
+        formato_saida="-",
+        tamanho_entrada_mb=tam_mb,
+        tamanho_saida_mb=None,
+        linhas_saida=df_tratado.height,
+        colunas_saida=df_tratado.width,
+        tempo_s=tempo_s,
+        pico_mem_mb=mem_mb,
+    )
+    print(
+        f"Leitura [{fmt_real} | {tam_mb:.2f} MB] -> {df_tratado.shape} "
+        f"| {tempo_s:.4f}s | {mem_mb:.2f} MB (salvo no log)"
+    )
+    return df_tratado
 
 
 def plotar_crime_4_linhas(df_base: pl.DataFrame, col_crime: str, titulo_crime: str, ano_gta: int) -> None:
@@ -107,7 +183,7 @@ def plotar_crime_4_linhas(df_base: pl.DataFrame, col_crime: str, titulo_crime: s
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Gera gráficos de 4 linhas por crime escolhendo o ano da curva do GTA 5."
+        description="Gera gráficos de 4 linhas por crime escolhendo o ano da curva do GTA 5 e o formato de entrada."
     )
     parser.add_argument(
         "--ano-gta",
@@ -116,6 +192,14 @@ def parse_args() -> argparse.Namespace:
         default=ANO_GTA_PADRAO,
         help="Ano do Google Trends GTA 5 a exibir (2012, 2013 ou 2014).",
     )
+    parser.add_argument(
+        "--formato",
+        "--entrada",
+        dest="formato",
+        choices=["auto", "parquet", "csv"],
+        default="auto",
+        help="Formato de leitura da base cruzada (padrão: auto).",
+    )
     return parser.parse_args()
 
 
@@ -123,20 +207,7 @@ def main() -> None:
     args = parse_args()
     PASTA_FIG.mkdir(parents=True, exist_ok=True)
 
-    df_base = (
-        pl.read_parquet(ARQ_CRUZADO)
-        .with_columns(
-            pl.col("month")
-            .cast(pl.Utf8)
-            .str.strip_chars()
-            .str.to_lowercase()
-            .replace(ORDEM_MESES)
-            .cast(pl.Int64)
-            .alias("mes_num"),
-            pl.col("year").cast(pl.Int64),
-        )
-        .filter(pl.col("year").is_in(ANOS_DISPONIVEIS) & pl.col("mes_num").is_between(1, 12))
-    )
+    df_base = _carregar_base_cruzada(args.formato, args.ano_gta)
 
     for col_crime, titulo in CRIMES_ESCOLHIDOS.items():
         plotar_crime_4_linhas(df_base, col_crime, titulo, args.ano_gta)
