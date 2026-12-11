@@ -1,11 +1,10 @@
 import argparse
-import time
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import polars as pl
 
-from bench_utils import pico_memoria_mb, registrar_benchmark, tamanho_arquivo_mb
+from bench_utils import medir_bloco, registrar_benchmark, tamanho_arquivo_mb
 
 RAIZ = Path(__file__).resolve().parent.parent
 PASTA_PROC = RAIZ / "data" / "processed"
@@ -60,10 +59,9 @@ def _carregar_base_cruzada(formato: str, ano_gta: int) -> pl.DataFrame:
     tam_mb = tamanho_arquivo_mb(arq)
 
     # 1. Leitura
-    t0 = time.perf_counter()
-    df_lido = pl.read_parquet(arq) if fmt_real == "parquet" else pl.read_csv(arq, infer_schema_length=10_000)
-    dt_read = time.perf_counter() - t0
-    mem_read = pico_memoria_mb()
+    with medir_bloco() as m_read:
+        df_lido = pl.read_parquet(arq) if fmt_real == "parquet" else pl.read_csv(arq, infer_schema_length=10_000)
+
     etapa_read = f"leitura_graficos_por_crime_gta_{ano_gta}"
     registrar_benchmark(
         etapa=etapa_read,
@@ -75,22 +73,26 @@ def _carregar_base_cruzada(formato: str, ano_gta: int) -> pl.DataFrame:
         tamanho_saida_mb=None,
         linhas_saida=df_lido.height,
         colunas_saida=df_lido.width,
-        tempo_s=dt_read,
-        pico_mem_mb=mem_read,
+        tempo_s=m_read.tempo_s,
+        pico_mem_mb=m_read.pico_mem_mb,
+        mem_fim_mb=m_read.mem_fim_mb,
+        delta_mem_mb=m_read.delta_mem_mb,
     )
-    print(f"[{etapa_read}] ({fmt_real} | {tam_mb:.2f} MB) -> {dt_read:.4f}s | {mem_read:.2f} MB")
+    print(
+        f"[{etapa_read}] ({fmt_real} | {tam_mb:.2f} MB) -> "
+        f"{m_read.tempo_s:.4f}s | pico={m_read.pico_mem_mb:.2f}MB | delta={m_read.delta_mem_mb:+.2f}MB"
+    )
 
     # 2. Preparação / filtro
-    t0 = time.perf_counter()
-    df_tratado = (
-        df_lido.with_columns(
-            pl.col("month").cast(pl.Utf8).str.strip_chars().str.to_lowercase().replace(ORDEM_MESES).cast(pl.Int64).alias("mes_num"),
-            pl.col("year").cast(pl.Int64),
+    with medir_bloco() as m_proc:
+        df_tratado = (
+            df_lido.with_columns(
+                pl.col("month").cast(pl.Utf8).str.strip_chars().str.to_lowercase().replace(ORDEM_MESES).cast(pl.Int64).alias("mes_num"),
+                pl.col("year").cast(pl.Int64),
+            )
+            .filter(pl.col("year").is_in(ANOS_DISPONIVEIS) & pl.col("mes_num").is_between(1, 12))
         )
-        .filter(pl.col("year").is_in(ANOS_DISPONIVEIS) & pl.col("mes_num").is_between(1, 12))
-    )
-    dt_proc = time.perf_counter() - t0
-    mem_proc = pico_memoria_mb()
+
     etapa_proc = f"processamento_graficos_por_crime_gta_{ano_gta}"
     registrar_benchmark(
         etapa=etapa_proc,
@@ -102,10 +104,15 @@ def _carregar_base_cruzada(formato: str, ano_gta: int) -> pl.DataFrame:
         tamanho_saida_mb=None,
         linhas_saida=df_tratado.height,
         colunas_saida=df_tratado.width,
-        tempo_s=dt_proc,
-        pico_mem_mb=mem_proc,
+        tempo_s=m_proc.tempo_s,
+        pico_mem_mb=m_proc.pico_mem_mb,
+        mem_fim_mb=m_proc.mem_fim_mb,
+        delta_mem_mb=m_proc.delta_mem_mb,
     )
-    print(f"[{etapa_proc}] -> {dt_proc:.4f}s | {mem_proc:.2f} MB")
+    print(
+        f"[{etapa_proc}] -> {m_proc.tempo_s:.4f}s | "
+        f"pico={m_proc.pico_mem_mb:.2f}MB | delta={m_proc.delta_mem_mb:+.2f}MB"
+    )
     return df_tratado
 
 

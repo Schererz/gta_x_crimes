@@ -43,6 +43,7 @@ def executar_pipeline(
 
         elif atual == "graficos":
             gerar_graficos.PASTA_FIG.mkdir(parents=True, exist_ok=True)
+            gerar_graficos.PASTA_BENCH.mkdir(parents=True, exist_ok=True)
             gerar_graficos.plotar_benchmarks()
             gerar_graficos.plotar_serie_temporal_us(entrada)
             gerar_graficos.resumo_antes_depois(entrada)

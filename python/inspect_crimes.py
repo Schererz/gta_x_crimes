@@ -1,10 +1,9 @@
 import argparse
-import time
 from pathlib import Path
 
 import polars as pl
 
-from bench_utils import pico_memoria_mb, registrar_benchmark, tamanho_arquivo_mb
+from bench_utils import medir_bloco, registrar_benchmark, tamanho_arquivo_mb
 
 RAIZ = Path(__file__).resolve().parent.parent
 PASTA_RAW = RAIZ / "data" / "raw"
@@ -72,8 +71,10 @@ def _registrar_etapa(
     linhas: int,
     colunas: int,
     tempo_s: float,
+    pico_mem_mb: float,
+    mem_fim_mb: float | None = None,
+    delta_mem_mb: float | None = None,
 ) -> None:
-    mem_mb = pico_memoria_mb()
     registrar_benchmark(
         etapa=etapa,
         ferramenta="polars",
@@ -85,122 +86,155 @@ def _registrar_etapa(
         linhas_saida=linhas,
         colunas_saida=colunas,
         tempo_s=tempo_s,
-        pico_mem_mb=mem_mb,
+        pico_mem_mb=pico_mem_mb,
+        mem_fim_mb=mem_fim_mb,
+        delta_mem_mb=delta_mem_mb,
     )
-    print(f"[{etapa}] ({formato_entrada} | {tam_entrada_mb:.2f} MB) -> {tempo_s:.4f}s | {mem_mb:.2f} MB")
+    tam_str = f"{tam_entrada_mb:.2f} MB" if tam_entrada_mb is not None else "n/a"
+    delta_str = f" | delta={delta_mem_mb:+.2f}MB" if delta_mem_mb is not None else ""
+    print(f"[{etapa}] ({formato_entrada} | {tam_str}) -> {tempo_s:.4f}s | pico={pico_mem_mb:.2f}MB{delta_str}")
 
 
 def bases(arquivos: list[Path], fmt_rotulo: str) -> None:
     tam_total_mb = tamanho_arquivo_mb(arquivos)
     schemas: dict[str, dict[str, str]] = {}
 
-    t0_leitura = time.perf_counter()
-    contagens: list[tuple[str, int, int]] = []
-    for arq in arquivos:
-        lf = _scan_arquivo(arq)
-        schema = lf.collect_schema()
-        qtd_linhas = lf.select(pl.len().alias("n")).collect().item()
-        schemas[arq.name] = {col: str(dtype) for col, dtype in schema.items()}
-        contagens.append((arq.name, int(qtd_linhas), len(schema)))
-    dt_leitura = time.perf_counter() - t0_leitura
+    with medir_bloco() as m_leitura:
+        contagens: list[tuple[str, int, int]] = []
+        for arq in arquivos:
+            lf = _scan_arquivo(arq)
+            schema = lf.collect_schema()
+            qtd_linhas = lf.select(pl.len().alias("n")).collect().item()
+            schemas[arq.name] = {col: str(dtype) for col, dtype in schema.items()}
+            contagens.append((arq.name, int(qtd_linhas), len(schema)))
 
     total_linhas = sum(x[1] for x in contagens)
     qtd_cols = contagens[0][2] if contagens else 0
-    _registrar_etapa("leitura_inspecao_bases", "scan", fmt_rotulo, tam_total_mb, total_linhas, qtd_cols, dt_leitura)
+    _registrar_etapa(
+        "leitura_inspecao_bases", "scan", fmt_rotulo, tam_total_mb, total_linhas, qtd_cols,
+        m_leitura.tempo_s, m_leitura.pico_mem_mb, m_leitura.mem_fim_mb, m_leitura.delta_mem_mb
+    )
 
-    t0_analise = time.perf_counter()
-    for nome, qtd_linhas, ncols in contagens:
-        print(f"- {nome}: {qtd_linhas:,} linhas | {ncols} colunas")
+    with medir_bloco() as m_analise:
+        for nome, qtd_linhas, ncols in contagens:
+            print(f"- {nome}: {qtd_linhas:,} linhas | {ncols} colunas")
 
-    nomes_arquivos = list(schemas.keys())
-    base_cols = set(schemas[nomes_arquivos[0]].keys())
-    iguais = all(set(schemas[k].keys()) == base_cols for k in nomes_arquivos[1:])
-    print(f"Mesmas colunas nos arquivos? {iguais}")
-    dt_analise = time.perf_counter() - t0_analise
-    _registrar_etapa("analise_inspecao_bases", "inspect", fmt_rotulo, tam_total_mb, total_linhas, qtd_cols, dt_analise)
+        nomes_arquivos = list(schemas.keys())
+        base_cols = set(schemas[nomes_arquivos[0]].keys())
+        iguais = all(set(schemas[k].keys()) == base_cols for k in nomes_arquivos[1:])
+        print(f"Mesmas colunas nos arquivos? {iguais}")
+
+    _registrar_etapa(
+        "analise_inspecao_bases", "inspect", fmt_rotulo, tam_total_mb, total_linhas, qtd_cols,
+        m_analise.tempo_s, m_analise.pico_mem_mb, m_analise.mem_fim_mb, m_analise.delta_mem_mb
+    )
 
 
 def chaves(arquivos: list[Path], fmt_rotulo: str) -> None:
     tam_total_mb = tamanho_arquivo_mb(arquivos)
 
-    t0_leitura = time.perf_counter()
-    df = _scan_lista(arquivos).select("year", "month", "date", "state_abb", "state").collect()
-    dt_leitura = time.perf_counter() - t0_leitura
-    _registrar_etapa("leitura_inspecao_chaves", "collect", fmt_rotulo, tam_total_mb, df.height, df.width, dt_leitura)
+    with medir_bloco() as m_leitura:
+        df = _scan_lista(arquivos).select("year", "month", "date", "state_abb", "state").collect()
 
-    t0_analise = time.perf_counter()
-    print("Anos distintos:")
-    print(df.select("year").unique().sort("year"))
+    _registrar_etapa(
+        "leitura_inspecao_chaves", "collect", fmt_rotulo, tam_total_mb, df.height, df.width,
+        m_leitura.tempo_s, m_leitura.pico_mem_mb, m_leitura.mem_fim_mb, m_leitura.delta_mem_mb
+    )
 
-    print("\nAmostra de year, month, date, state_abb, state:")
-    print(df.select("year", "month", "date", "state_abb", "state").unique().head(15))
+    with medir_bloco() as m_analise:
+        print("Anos distintos:")
+        print(df.select("year").unique().sort("year"))
 
-    qtd_estados = df.select(pl.col("state_abb").n_unique()).item()
-    print("\nEstados distintos (qtd):", qtd_estados)
-    dt_analise = time.perf_counter() - t0_analise
-    _registrar_etapa("analise_inspecao_chaves", "inspect", fmt_rotulo, tam_total_mb, df.height, df.width, dt_analise)
+        print("\nAmostra de year, month, date, state_abb, state:")
+        print(df.select("year", "month", "date", "state_abb", "state").unique().head(15))
+
+        qtd_estados = df.select(pl.col("state_abb").n_unique()).item()
+        print("\nEstados distintos (qtd):", qtd_estados)
+
+    _registrar_etapa(
+        "analise_inspecao_chaves", "inspect", fmt_rotulo, tam_total_mb, df.height, df.width,
+        m_analise.tempo_s, m_analise.pico_mem_mb, m_analise.mem_fim_mb, m_analise.delta_mem_mb
+    )
 
 
 def colunas(arquivos: list[Path], fmt_rotulo: str) -> None:
     tam_total_mb = tamanho_arquivo_mb([arquivos[0]])
 
-    t0_leitura = time.perf_counter()
-    schema = _scan_arquivo(arquivos[0]).collect_schema()
-    dt_leitura = time.perf_counter() - t0_leitura
-    _registrar_etapa("leitura_inspecao_colunas", "schema", fmt_rotulo, tam_total_mb, 0, len(schema), dt_leitura)
+    with medir_bloco() as m_leitura:
+        schema = _scan_arquivo(arquivos[0]).collect_schema()
 
-    t0_analise = time.perf_counter()
-    print(f"Total de colunas ({len(schema)}) em {arquivos[0].name}:")
-    for col, tipo in schema.items():
-        print(f"  - {col}: {tipo}")
-    dt_analise = time.perf_counter() - t0_analise
-    _registrar_etapa("analise_inspecao_colunas", "inspect", fmt_rotulo, tam_total_mb, 0, len(schema), dt_analise)
+    _registrar_etapa(
+        "leitura_inspecao_colunas", "schema", fmt_rotulo, tam_total_mb, 0, len(schema),
+        m_leitura.tempo_s, m_leitura.pico_mem_mb, m_leitura.mem_fim_mb, m_leitura.delta_mem_mb
+    )
+
+    with medir_bloco() as m_analise:
+        print(f"Total de colunas ({len(schema)}) em {arquivos[0].name}:")
+        for col, tipo in schema.items():
+            print(f"  - {col}: {tipo}")
+
+    _registrar_etapa(
+        "analise_inspecao_colunas", "inspect", fmt_rotulo, tam_total_mb, 0, len(schema),
+        m_analise.tempo_s, m_analise.pico_mem_mb, m_analise.mem_fim_mb, m_analise.delta_mem_mb
+    )
 
 
 def estados(arquivos: list[Path], fmt_rotulo: str) -> None:
     tam_total_mb = tamanho_arquivo_mb(arquivos)
 
-    t0_leitura = time.perf_counter()
-    df = _scan_lista(arquivos).select("year", "month", "date", "state_abb", "state", "actual_index_total").collect()
-    dt_leitura = time.perf_counter() - t0_leitura
-    _registrar_etapa("leitura_inspecao_estados", "collect", fmt_rotulo, tam_total_mb, df.height, df.width, dt_leitura)
+    with medir_bloco() as m_leitura:
+        df = _scan_lista(arquivos).select("year", "month", "date", "state_abb", "state", "actual_index_total").collect()
 
-    t0_analise = time.perf_counter()
-    print("Valores distintos de state_abb e state:")
-    print(df.select("state_abb", "state").unique().sort("state_abb"))
-
-    print("\nNulos nas colunas principais:")
-    print(
-        df.select(
-            pl.col("year").null_count().alias("null_year"),
-            pl.col("month").null_count().alias("null_month"),
-            pl.col("date").null_count().alias("null_date"),
-            pl.col("state_abb").null_count().alias("null_state_abb"),
-            pl.col("actual_index_total").null_count().alias("null_actual_index_total"),
-        )
+    _registrar_etapa(
+        "leitura_inspecao_estados", "collect", fmt_rotulo, tam_total_mb, df.height, df.width,
+        m_leitura.tempo_s, m_leitura.pico_mem_mb, m_leitura.mem_fim_mb, m_leitura.delta_mem_mb
     )
-    dt_analise = time.perf_counter() - t0_analise
-    _registrar_etapa("analise_inspecao_estados", "inspect", fmt_rotulo, tam_total_mb, df.height, df.width, dt_analise)
+
+    with medir_bloco() as m_analise:
+        print("Valores distintos de state_abb e state:")
+        print(df.select("state_abb", "state").unique().sort("state_abb"))
+
+        print("\nNulos nas colunas principais:")
+        print(
+            df.select(
+                pl.col("year").null_count().alias("null_year"),
+                pl.col("month").null_count().alias("null_month"),
+                pl.col("date").null_count().alias("null_date"),
+                pl.col("state_abb").null_count().alias("null_state_abb"),
+                pl.col("actual_index_total").null_count().alias("null_actual_index_total"),
+            )
+        )
+
+    _registrar_etapa(
+        "analise_inspecao_estados", "inspect", fmt_rotulo, tam_total_mb, df.height, df.width,
+        m_analise.tempo_s, m_analise.pico_mem_mb, m_analise.mem_fim_mb, m_analise.delta_mem_mb
+    )
 
 
 def codigos_estados(arquivos: list[Path], fmt_rotulo: str) -> None:
     tam_total_mb = tamanho_arquivo_mb(arquivos)
 
-    t0_leitura = time.perf_counter()
-    df = _scan_lista(arquivos).select("state_abb", "state").collect()
-    dt_leitura = time.perf_counter() - t0_leitura
-    _registrar_etapa("leitura_inspecao_codigos_estados", "collect", fmt_rotulo, tam_total_mb, df.height, df.width, dt_leitura)
+    with medir_bloco() as m_leitura:
+        df = _scan_lista(arquivos).select("state_abb", "state").collect()
 
-    t0_analise = time.perf_counter()
-    df_estados = (
-        df.group_by("state_abb", "state")
-        .agg(pl.len().alias("qtd_linhas"))
-        .sort("state_abb")
+    _registrar_etapa(
+        "leitura_inspecao_codigos_estados", "collect", fmt_rotulo, tam_total_mb, df.height, df.width,
+        m_leitura.tempo_s, m_leitura.pico_mem_mb, m_leitura.mem_fim_mb, m_leitura.delta_mem_mb
     )
-    with pl.Config(tbl_rows=60):
-        print(df_estados)
-    dt_analise = time.perf_counter() - t0_analise
-    _registrar_etapa("analise_inspecao_codigos_estados", "inspect", fmt_rotulo, tam_total_mb, df_estados.height, df_estados.width, dt_analise)
+
+    with medir_bloco() as m_analise:
+        df_estados = (
+            df.group_by("state_abb", "state")
+            .agg(pl.len().alias("qtd_linhas"))
+            .sort("state_abb")
+        )
+        with pl.Config(tbl_rows=60):
+            print(df_estados)
+
+    _registrar_etapa(
+        "analise_inspecao_codigos_estados", "inspect", fmt_rotulo, tam_total_mb, df_estados.height, df_estados.width,
+        m_analise.tempo_s, m_analise.pico_mem_mb, m_analise.mem_fim_mb, m_analise.delta_mem_mb
+    )
 
 
 def main() -> None:

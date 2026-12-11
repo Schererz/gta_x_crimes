@@ -9,7 +9,8 @@ import polars as pl
 import psutil
 
 RAIZ = Path(__file__).resolve().parent.parent
-LOG_BENCH_CSV = RAIZ / "data" / "processed" / "historico_benchmarks.csv"
+PASTA_BENCHMARK = RAIZ / "outputs" / "benchmark"
+LOG_BENCH_CSV = PASTA_BENCHMARK / "historico_benchmarks.csv"
 
 ORDEM_COLUNAS = [
     "timestamp_utc",

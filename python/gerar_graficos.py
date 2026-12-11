@@ -10,9 +10,10 @@ from bench_utils import pico_memoria_mb, registrar_benchmark, tamanho_arquivo_mb
 RAIZ = Path(__file__).resolve().parent.parent
 PASTA_PROC = RAIZ / "data" / "processed"
 PASTA_FIG = RAIZ / "outputs" / "graficos"
+PASTA_BENCH = RAIZ / "outputs" / "benchmark"
 
 BASE_CRUZADO_SEM_EXT = PASTA_PROC / "crimes_gtav_mensal_estado_2012_2014"
-ARQ_BENCH = PASTA_PROC / "historico_benchmarks.csv"
+ARQ_BENCH = PASTA_BENCH / "historico_benchmarks.csv"
 
 ORDEM_MESES = {
     "january": 1, "february": 2, "march": 3, "april": 4,
@@ -71,9 +72,10 @@ def _ler_base_cruzada(formato: str, etapa_leitura: str) -> pl.DataFrame:
 
 def plotar_benchmarks() -> None:
     if not ARQ_BENCH.exists():
-        print("historico_benchmarks.csv não encontrado.")
+        print(f"historico_benchmarks.csv não encontrado em: {ARQ_BENCH}")
         return
 
+    PASTA_BENCH.mkdir(parents=True, exist_ok=True)
     tam_bench_mb = tamanho_arquivo_mb(ARQ_BENCH)
     t0 = time.perf_counter()
     df = pl.read_csv(ARQ_BENCH).with_columns(
@@ -146,6 +148,7 @@ def plotar_benchmarks() -> None:
     axes[0].set_yticklabels(rotulos)
     axes[0].set_xlabel("Tempo médio (s)")
     axes[0].set_title("Tempo médio por etapa")
+    axes[0].set_xlim(0, max(tempos) * 1.18 if tempos else 1)
     axes[0].bar_label(barras_t, fmt="%.3fs", padding=4)
 
     barras_m = axes[1].barh(list(pos), mems, color="#d97706")
@@ -153,10 +156,11 @@ def plotar_benchmarks() -> None:
     axes[1].set_yticklabels(rotulos)
     axes[1].set_xlabel("Pico médio de memória (MB)")
     axes[1].set_title("Pico médio de memória por etapa")
+    axes[1].set_xlim(0, max(mems) * 1.18 if mems else 1)
     axes[1].bar_label(barras_m, fmt="%.1f MB", padding=4)
 
     plt.tight_layout()
-    plt.savefig(PASTA_FIG / "01_benchmarks_tempo_memoria.png", dpi=150)
+    plt.savefig(PASTA_BENCH / "01_benchmarks_tempo_memoria.png", dpi=150)
     plt.close()
 
 
@@ -292,6 +296,7 @@ def main() -> None:
     plotar_serie_temporal_us(args.formato)
     resumo_antes_depois(args.formato)
     print(f"\nGráficos salvos em: {PASTA_FIG}")
+    print(f"Gráfico de benchmark salvo em: {PASTA_BENCH / '01_benchmarks_tempo_memoria.png'}")
 
 
 if __name__ == "__main__":

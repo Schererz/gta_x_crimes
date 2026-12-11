@@ -1,12 +1,11 @@
 import argparse
 import re
-import time
 from pathlib import Path
 
 import duckdb
 import polars as pl
 
-from bench_utils import pico_memoria_mb, registrar_benchmark, tamanho_arquivo_mb
+from bench_utils import medir_bloco, pico_memoria_mb, registrar_benchmark, tamanho_arquivo_mb
 
 RAIZ = Path(__file__).resolve().parent.parent
 PASTA_RAW = RAIZ / "data" / "raw"
@@ -128,7 +127,9 @@ def _log_etapa(
     linhas: int,
     colunas: int,
     tempo_s: float,
-    mem_mb: float,
+    pico_mem_mb: float,
+    mem_fim_mb: float | None = None,
+    delta_mem_mb: float | None = None,
     detalhe: str = "",
 ) -> None:
     registrar_benchmark(
@@ -142,10 +143,13 @@ def _log_etapa(
         linhas_saida=linhas,
         colunas_saida=colunas,
         tempo_s=tempo_s,
-        pico_mem_mb=mem_mb,
+        pico_mem_mb=pico_mem_mb,
+        mem_fim_mb=mem_fim_mb,
+        delta_mem_mb=delta_mem_mb,
     )
     extra = f" | {detalhe}" if detalhe else ""
-    print(f"[{etapa}] ({ferramenta}/{modo}){extra} -> {tempo_s:.4f}s | {mem_mb:.2f} MB")
+    delta_str = f" | delta={delta_mem_mb:+.2f}MB" if delta_mem_mb is not None else ""
+    print(f"[{etapa}] ({ferramenta}/{modo}){extra} -> {tempo_s:.4f}s | pico={pico_mem_mb:.2f}MB{delta_str}")
 
 
 def rodar_polars(engine: str = "auto", formato_entrada: str = "auto", formato_saida: str = "parquet") -> None:
@@ -156,117 +160,115 @@ def rodar_polars(engine: str = "auto", formato_entrada: str = "auto", formato_sa
 
     # 1. Leitura crimes
     tam_crimes_mb = tamanho_arquivo_mb(arq_crimes)
-    t0 = time.perf_counter()
-    df_crimes = _ler_df_polars(arq_crimes, fmt_crimes).with_columns(
-        pl.col("year").cast(pl.Int64),
-        pl.col("month").cast(pl.Utf8).str.strip_chars().str.to_lowercase(),
-        pl.col("state_abb").str.strip_chars().str.to_uppercase(),
-    )
+    with medir_bloco() as m1:
+        df_crimes = _ler_df_polars(arq_crimes, fmt_crimes).with_columns(
+            pl.col("year").cast(pl.Int64),
+            pl.col("month").cast(pl.Utf8).str.strip_chars().str.to_lowercase(),
+            pl.col("state_abb").str.strip_chars().str.to_uppercase(),
+        )
     _log_etapa(
         "leitura_crimes", "polars", engine, fmt_crimes, "-",
         tam_crimes_mb, None, df_crimes.height, df_crimes.width,
-        time.perf_counter() - t0, pico_memoria_mb(), f"{fmt_crimes} {tam_crimes_mb:.2f}MB"
+        m1.tempo_s, m1.pico_mem_mb, m1.mem_fim_mb, m1.delta_mem_mb, f"{fmt_crimes} {tam_crimes_mb:.2f}MB"
     )
 
     # 2. Leitura trends time_series
     tam_ts_mb = tamanho_arquivo_mb(arqs_ts)
-    t0 = time.perf_counter()
-    frames_ts = [
-        _ler_df_polars(arq, fmt_ts).select(
-            pl.col("Time").cast(pl.Utf8).str.strip_chars().str.to_date("%Y-%m-%d", strict=False).alias("data_semana"),
-            _limpar_indice_trends(pl.col("GTA 5")).alias("gta5_indice"),
-        )
-        for arq in arqs_ts
-    ]
-    df_ts_raw = pl.concat(frames_ts, how="diagonal_relaxed")
+    with medir_bloco() as m2:
+        frames_ts = [
+            _ler_df_polars(arq, fmt_ts).select(
+                pl.col("Time").cast(pl.Utf8).str.strip_chars().str.to_date("%Y-%m-%d", strict=False).alias("data_semana"),
+                _limpar_indice_trends(pl.col("GTA 5")).alias("gta5_indice"),
+            )
+            for arq in arqs_ts
+        ]
+        df_ts_raw = pl.concat(frames_ts, how="diagonal_relaxed")
     _log_etapa(
         "leitura_trends_time_series", "polars", engine, fmt_ts, "-",
         tam_ts_mb, None, df_ts_raw.height, df_ts_raw.width,
-        time.perf_counter() - t0, pico_memoria_mb(), f"{fmt_ts} {tam_ts_mb:.2f}MB"
+        m2.tempo_s, m2.pico_mem_mb, m2.mem_fim_mb, m2.delta_mem_mb, f"{fmt_ts} {tam_ts_mb:.2f}MB"
     )
 
     # 3. Leitura trends by_region
     tam_reg_mb = tamanho_arquivo_mb(arqs_reg)
-    t0 = time.perf_counter()
-    frames_reg = []
-    for arq in arqs_reg:
-        ano_ref = _extrair_ano_arquivo(arq)
-        col_nome = f"gta5_regiao_indice_{ano_ref}"
-        lf = (
-            _ler_df_polars(arq, fmt_reg)
-            .with_columns(
-                pl.col("Region").cast(pl.Utf8).str.strip_chars().str.to_lowercase().alias("region_norm"),
-                _limpar_indice_trends(pl.col("GTA 5")).alias(col_nome),
+    with medir_bloco() as m3:
+        frames_reg = []
+        for arq in arqs_reg:
+            ano_ref = _extrair_ano_arquivo(arq)
+            col_nome = f"gta5_regiao_indice_{ano_ref}"
+            lf = (
+                _ler_df_polars(arq, fmt_reg)
+                .with_columns(
+                    pl.col("Region").cast(pl.Utf8).str.strip_chars().str.to_lowercase().alias("region_norm"),
+                    _limpar_indice_trends(pl.col("GTA 5")).alias(col_nome),
+                )
+                .with_columns(pl.col("region_norm").replace(ESTADO_PARA_SIGLA).alias("state_abb"))
+                .filter(pl.col("state_abb").is_in(list(ESTADO_PARA_SIGLA.values())))
+                .select("state_abb", col_nome)
             )
-            .with_columns(pl.col("region_norm").replace(ESTADO_PARA_SIGLA).alias("state_abb"))
-            .filter(pl.col("state_abb").is_in(list(ESTADO_PARA_SIGLA.values())))
-            .select("state_abb", col_nome)
-        )
-        frames_reg.append(lf)
-    df_reg_base = frames_reg[0]
-    for outro in frames_reg[1:]:
-        df_reg_base = df_reg_base.join(outro, on="state_abb", how="full", coalesce=True)
+            frames_reg.append(lf)
+        df_reg_base = frames_reg[0]
+        for outro in frames_reg[1:]:
+            df_reg_base = df_reg_base.join(outro, on="state_abb", how="full", coalesce=True)
     _log_etapa(
         "leitura_trends_regiao", "polars", engine, fmt_reg, "-",
         tam_reg_mb, None, df_reg_base.height, df_reg_base.width,
-        time.perf_counter() - t0, pico_memoria_mb(), f"{fmt_reg} {tam_reg_mb:.2f}MB"
+        m3.tempo_s, m3.pico_mem_mb, m3.mem_fim_mb, m3.delta_mem_mb, f"{fmt_reg} {tam_reg_mb:.2f}MB"
     )
 
     # 4. Transformação / cruzamento em memória
     rotulo_entrada = "+".join(sorted({fmt_crimes, fmt_ts, fmt_reg}))
     tam_total_in = tamanho_arquivo_mb([arq_crimes] + arqs_ts + arqs_reg)
-    t0 = time.perf_counter()
-    mensal = (
-        df_ts_raw.lazy()
-        .filter(pl.col("data_semana").is_not_null())
-        .with_columns(
-            pl.col("data_semana").dt.year().cast(pl.Int64).alias("year"),
-            _numero_mes_para_nome(pl.col("data_semana").dt.month()).alias("month"),
+    with medir_bloco() as m4:
+        mensal = (
+            df_ts_raw.lazy()
+            .filter(pl.col("data_semana").is_not_null())
+            .with_columns(
+                pl.col("data_semana").dt.year().cast(pl.Int64).alias("year"),
+                _numero_mes_para_nome(pl.col("data_semana").dt.month()).alias("month"),
+            )
+            .filter(pl.col("year").is_in([2012, 2013, 2014]))
+            .group_by("year", "month")
+            .agg(
+                pl.col("gta5_indice").mean().round(2).alias("gta5_trends_media_mensal"),
+                pl.col("gta5_indice").max().alias("gta5_trends_max_mensal"),
+            )
         )
-        .filter(pl.col("year").is_in([2012, 2013, 2014]))
-        .group_by("year", "month")
-        .agg(
-            pl.col("gta5_indice").mean().round(2).alias("gta5_trends_media_mensal"),
-            pl.col("gta5_indice").max().alias("gta5_trends_max_mensal"),
+        df_final = (
+            df_crimes.lazy()
+            .join(mensal, on=["year", "month"], how="left")
+            .join(df_reg_base.lazy(), on="state_abb", how="left")
+            .sort("date", "state_abb")
+            .collect(engine=engine)
         )
-    )
-    df_final = (
-        df_crimes.lazy()
-        .join(mensal, on=["year", "month"], how="left")
-        .join(df_reg_base.lazy(), on="state_abb", how="left")
-        .sort("date", "state_abb")
-        .collect(engine=engine)
-    )
     _log_etapa(
         "transformacao_cruzamento", "polars", engine, rotulo_entrada, "-",
         tam_total_in, None, df_final.height, df_final.width,
-        time.perf_counter() - t0, pico_memoria_mb(), f"shape={df_final.shape}"
+        m4.tempo_s, m4.pico_mem_mb, m4.mem_fim_mb, m4.delta_mem_mb, f"shape={df_final.shape}"
     )
 
     # 5. Escrita separada por formato escolhido
     fmt_out = formato_saida.lower()
     if fmt_out in ("parquet", "ambos"):
         arq_pq = SAIDA_CRUZADA_SEM_EXT.with_suffix(".parquet")
-        t0 = time.perf_counter()
-        df_final.write_parquet(arq_pq)
-        dt = time.perf_counter() - t0
+        with medir_bloco() as m_pq:
+            df_final.write_parquet(arq_pq)
         tam_pq = tamanho_arquivo_mb(arq_pq)
         _log_etapa(
             "escrita_saida_parquet", "polars", engine, rotulo_entrada, "parquet",
             tam_total_in, tam_pq, df_final.height, df_final.width,
-            dt, pico_memoria_mb(), f"parquet {tam_pq:.2f}MB"
+            m_pq.tempo_s, m_pq.pico_mem_mb, m_pq.mem_fim_mb, m_pq.delta_mem_mb, f"parquet {tam_pq:.2f}MB"
         )
 
     if fmt_out in ("csv", "ambos"):
         arq_csv = SAIDA_CRUZADA_SEM_EXT.with_suffix(".csv")
-        t0 = time.perf_counter()
-        df_final.write_csv(arq_csv)
-        dt = time.perf_counter() - t0
+        with medir_bloco() as m_csv:
+            df_final.write_csv(arq_csv)
         tam_csv = tamanho_arquivo_mb(arq_csv)
         _log_etapa(
             "escrita_saida_csv", "polars", engine, rotulo_entrada, "csv",
             tam_total_in, tam_csv, df_final.height, df_final.width,
-            dt, pico_memoria_mb(), f"csv {tam_csv:.2f}MB"
+            m_csv.tempo_s, m_csv.pico_mem_mb, m_csv.mem_fim_mb, m_csv.delta_mem_mb, f"csv {tam_csv:.2f}MB"
         )
 
 
@@ -295,118 +297,141 @@ def rodar_duckdb(formato_entrada: str = "auto", formato_saida: str = "parquet") 
     ts_expr = _sql_leitura_duckdb(arqs_ts, fmt_ts)
 
     con = duckdb.connect()
-
-    # Leitura/materialização inicial das fontes no DuckDB
-    t0 = time.perf_counter()
-    con.execute(f"CREATE OR REPLACE TEMP TABLE tmp_crimes AS SELECT * FROM {crimes_expr};")
-    n_c, m_c = con.execute("SELECT COUNT(*), (SELECT COUNT(*) FROM (SELECT * FROM tmp_crimes LIMIT 0)) FROM tmp_crimes").fetchone()
-    _log_etapa("leitura_crimes", "duckdb", "sql", fmt_crimes, "-", tam_crimes_mb, None, n_c, m_c, time.perf_counter() - t0, pico_memoria_mb())
-
-    t0 = time.perf_counter()
-    con.execute(f"CREATE OR REPLACE TEMP TABLE tmp_ts AS SELECT * FROM {ts_expr};")
-    n_t, m_t = con.execute("SELECT COUNT(*), (SELECT COUNT(*) FROM (SELECT * FROM tmp_ts LIMIT 0)) FROM tmp_ts").fetchone()
-    _log_etapa("leitura_trends_time_series", "duckdb", "sql", fmt_ts, "-", tam_ts_mb, None, n_t, m_t, time.perf_counter() - t0, pico_memoria_mb())
-
-    ctes_regiao = []
-    joins_regiao = []
-    cols_regiao = []
-    t0 = time.perf_counter()
-    for arq in arqs_reg:
-        ano_ref = _extrair_ano_arquivo(arq)
-        cte_nome = f"reg_{ano_ref}"
-        col_nome = f"gta5_regiao_indice_{ano_ref}"
-        reg_expr = _sql_leitura_duckdb([arq], fmt_reg)
-        mapa_sql = " ".join(
-            f"WHEN LOWER(TRIM(CAST(\"Region\" AS VARCHAR))) = '{nome}' THEN '{sigla}'"
-            for nome, sigla in ESTADO_PARA_SIGLA.items()
+    try:
+        with medir_bloco() as m1:
+            con.execute(f"CREATE OR REPLACE TEMP TABLE tmp_crimes AS SELECT * FROM {crimes_expr};")
+            n_c, m_c = con.execute(
+                "SELECT COUNT(*), (SELECT COUNT(*) FROM (SELECT * FROM tmp_crimes LIMIT 0)) FROM tmp_crimes"
+            ).fetchone()
+        _log_etapa(
+            "leitura_crimes", "duckdb", "sql", fmt_crimes, "-",
+            tam_crimes_mb, None, n_c, m_c, m1.tempo_s, m1.pico_mem_mb, m1.mem_fim_mb, m1.delta_mem_mb
         )
-        ctes_regiao.append(
-            f"""
-            {cte_nome} AS (
+
+        with medir_bloco() as m2:
+            con.execute(f"CREATE OR REPLACE TEMP TABLE tmp_ts AS SELECT * FROM {ts_expr};")
+            n_t, m_t = con.execute(
+                "SELECT COUNT(*), (SELECT COUNT(*) FROM (SELECT * FROM tmp_ts LIMIT 0)) FROM tmp_ts"
+            ).fetchone()
+        _log_etapa(
+            "leitura_trends_time_series", "duckdb", "sql", fmt_ts, "-",
+            tam_ts_mb, None, n_t, m_t, m2.tempo_s, m2.pico_mem_mb, m2.mem_fim_mb, m2.delta_mem_mb
+        )
+
+        ctes_regiao = []
+        joins_regiao = []
+        cols_regiao = []
+        with medir_bloco() as m3:
+            for arq in arqs_reg:
+                ano_ref = _extrair_ano_arquivo(arq)
+                cte_nome = f"reg_{ano_ref}"
+                col_nome = f"gta5_regiao_indice_{ano_ref}"
+                reg_expr = _sql_leitura_duckdb([arq], fmt_reg)
+                mapa_sql = " ".join(
+                    f"WHEN LOWER(TRIM(CAST(\"Region\" AS VARCHAR))) = '{nome}' THEN '{sigla}'"
+                    for nome, sigla in ESTADO_PARA_SIGLA.items()
+                )
+                ctes_regiao.append(
+                    f"""
+                    {cte_nome} AS (
+                        SELECT
+                            CASE {mapa_sql} ELSE NULL END AS state_abb,
+                            COALESCE(
+                                CASE WHEN TRIM(CAST("GTA 5" AS VARCHAR)) = '<1' THEN 0.5
+                                     ELSE TRY_CAST(TRIM(CAST("GTA 5" AS VARCHAR)) AS DOUBLE)
+                                END,
+                                0.0
+                            ) AS {col_nome}
+                        FROM {reg_expr}
+                    )
+                    """
+                )
+                joins_regiao.append(
+                    f"LEFT JOIN {cte_nome} ON c.state_abb = {cte_nome}.state_abb AND {cte_nome}.state_abb IS NOT NULL"
+                )
+                cols_regiao.append(f"{cte_nome}.{col_nome}")
+
+            query_cruzada = f"""
+                WITH
+                ts_raw AS (
+                    SELECT
+                        TRY_CAST("Time" AS DATE) AS data_semana,
+                        COALESCE(
+                            CASE WHEN TRIM(CAST("GTA 5" AS VARCHAR)) = '<1' THEN 0.5
+                                 ELSE TRY_CAST(TRIM(CAST("GTA 5" AS VARCHAR)) AS DOUBLE)
+                            END,
+                            0.0
+                        ) AS gta5_indice
+                    FROM tmp_ts
+                ),
+                ts_mensal AS (
+                    SELECT
+                        CAST(EXTRACT(YEAR FROM data_semana) AS BIGINT) AS year,
+                        CASE EXTRACT(MONTH FROM data_semana)
+                            WHEN 1 THEN 'january' WHEN 2 THEN 'february' WHEN 3 THEN 'march'
+                            WHEN 4 THEN 'april' WHEN 5 THEN 'may' WHEN 6 THEN 'june'
+                            WHEN 7 THEN 'july' WHEN 8 THEN 'august' WHEN 9 THEN 'september'
+                            WHEN 10 THEN 'october' WHEN 11 THEN 'november' WHEN 12 THEN 'december'
+                        END AS month,
+                        ROUND(AVG(gta5_indice), 2) AS gta5_trends_media_mensal,
+                        MAX(gta5_indice) AS gta5_trends_max_mensal
+                    FROM ts_raw
+                    WHERE data_semana IS NOT NULL AND EXTRACT(YEAR FROM data_semana) IN (2012, 2013, 2014)
+                    GROUP BY 1, 2
+                ),
+                {",".join(ctes_regiao)}
                 SELECT
-                    CASE {mapa_sql} ELSE NULL END AS state_abb,
-                    COALESCE(
-                        CASE WHEN TRIM(CAST("GTA 5" AS VARCHAR)) = '<1' THEN 0.5
-                             ELSE TRY_CAST(TRIM(CAST("GTA 5" AS VARCHAR)) AS DOUBLE)
-                        END,
-                        0.0
-                    ) AS {col_nome}
-                FROM {reg_expr}
-            )
+                    c.*,
+                    m.gta5_trends_media_mensal,
+                    m.gta5_trends_max_mensal,
+                    {", ".join(cols_regiao)}
+                FROM tmp_crimes AS c
+                LEFT JOIN ts_mensal AS m
+                  ON CAST(c.year AS BIGINT) = m.year
+                 AND LOWER(TRIM(CAST(c.month AS VARCHAR))) = m.month
+                {" ".join(joins_regiao)}
+                ORDER BY c.date, c.state_abb
             """
+        _log_etapa(
+            "leitura_trends_regiao", "duckdb", "sql", fmt_reg, "-",
+            tam_reg_mb, None, len(arqs_reg), 2, m3.tempo_s, m3.pico_mem_mb, m3.mem_fim_mb, m3.delta_mem_mb
         )
-        joins_regiao.append(f"LEFT JOIN {cte_nome} ON c.state_abb = {cte_nome}.state_abb AND {cte_nome}.state_abb IS NOT NULL")
-        cols_regiao.append(f"{cte_nome}.{col_nome}")
 
-    con.execute(f"CREATE OR REPLACE TEMP TABLE tmp_reg AS WITH {','.join(ctes_regiao)} SELECT * FROM reg_{_extrair_ano_arquivo(arqs_reg[0])};")
-    # Cria tabela cruzada temporária separando transformação da escrita
-    query_cruzada = f"""
-        WITH
-        ts_raw AS (
-            SELECT
-                TRY_CAST("Time" AS DATE) AS data_semana,
-                COALESCE(
-                    CASE WHEN TRIM(CAST("GTA 5" AS VARCHAR)) = '<1' THEN 0.5
-                         ELSE TRY_CAST(TRIM(CAST("GTA 5" AS VARCHAR)) AS DOUBLE)
-                    END,
-                    0.0
-                ) AS gta5_indice
-            FROM tmp_ts
-        ),
-        ts_mensal AS (
-            SELECT
-                CAST(EXTRACT(YEAR FROM data_semana) AS BIGINT) AS year,
-                CASE EXTRACT(MONTH FROM data_semana)
-                    WHEN 1 THEN 'january' WHEN 2 THEN 'february' WHEN 3 THEN 'march'
-                    WHEN 4 THEN 'april' WHEN 5 THEN 'may' WHEN 6 THEN 'june'
-                    WHEN 7 THEN 'july' WHEN 8 THEN 'august' WHEN 9 THEN 'september'
-                    WHEN 10 THEN 'october' WHEN 11 THEN 'november' WHEN 12 THEN 'december'
-                END AS month,
-                ROUND(AVG(gta5_indice), 2) AS gta5_trends_media_mensal,
-                MAX(gta5_indice) AS gta5_trends_max_mensal
-            FROM ts_raw
-            WHERE data_semana IS NOT NULL AND EXTRACT(YEAR FROM data_semana) IN (2012, 2013, 2014)
-            GROUP BY 1, 2
-        ),
-        {",".join(ctes_regiao)}
-        SELECT
-            c.*,
-            m.gta5_trends_media_mensal,
-            m.gta5_trends_max_mensal,
-            {", ".join(cols_regiao)}
-        FROM tmp_crimes AS c
-        LEFT JOIN ts_mensal AS m
-          ON CAST(c.year AS BIGINT) = m.year
-         AND LOWER(TRIM(CAST(c.month AS VARCHAR))) = m.month
-        {" ".join(joins_regiao)}
-        ORDER BY c.date, c.state_abb
-    """
-    _log_etapa("leitura_trends_regiao", "duckdb", "sql", fmt_reg, "-", tam_reg_mb, None, len(arqs_reg), 2, time.perf_counter() - t0, pico_memoria_mb())
+        with medir_bloco() as m4:
+            con.execute(f"CREATE OR REPLACE TEMP TABLE tmp_cruzada AS {query_cruzada};")
+            linhas = con.execute("SELECT COUNT(*) FROM tmp_cruzada").fetchone()[0]
+            colunas = len(con.execute("SELECT * FROM tmp_cruzada LIMIT 0").description)
+        _log_etapa(
+            "transformacao_cruzamento", "duckdb", "sql", rotulo_entrada, "-",
+            tam_total_in, None, linhas, colunas, m4.tempo_s, m4.pico_mem_mb, m4.mem_fim_mb, m4.delta_mem_mb
+        )
 
-    t0 = time.perf_counter()
-    con.execute(f"CREATE OR REPLACE TEMP TABLE tmp_cruzada AS {query_cruzada};")
-    linhas = con.execute("SELECT COUNT(*) FROM tmp_cruzada").fetchone()[0]
-    colunas = len(con.execute("SELECT * FROM tmp_cruzada LIMIT 0").description)
-    _log_etapa("transformacao_cruzamento", "duckdb", "sql", rotulo_entrada, "-", tam_total_in, None, linhas, colunas, time.perf_counter() - t0, pico_memoria_mb())
+        fmt_out = formato_saida.lower()
+        if fmt_out in ("parquet", "ambos"):
+            arq_pq = SAIDA_CRUZADA_SEM_EXT.with_suffix(".parquet")
+            arq_pq_sql = str(arq_pq).replace("\\", "/")
+            with medir_bloco() as m_pq:
+                con.execute(f"COPY tmp_cruzada TO '{arq_pq_sql}' (FORMAT PARQUET);")
+            tam_pq = tamanho_arquivo_mb(arq_pq)
+            _log_etapa(
+                "escrita_saida_parquet", "duckdb", "sql", rotulo_entrada, "parquet",
+                tam_total_in, tam_pq, linhas, colunas,
+                m_pq.tempo_s, m_pq.pico_mem_mb, m_pq.mem_fim_mb, m_pq.delta_mem_mb, f"parquet {tam_pq:.2f}MB"
+            )
 
-    fmt_out = formato_saida.lower()
-    if fmt_out in ("parquet", "ambos"):
-        arq_pq = SAIDA_CRUZADA_SEM_EXT.with_suffix(".parquet")
-        arq_pq_sql = str(arq_pq).replace("\\", "/")
-        t0 = time.perf_counter()
-        con.execute(f"COPY tmp_cruzada TO '{arq_pq_sql}' (FORMAT PARQUET);")
-        dt = time.perf_counter() - t0
-        tam_pq = tamanho_arquivo_mb(arq_pq)
-        _log_etapa("escrita_saida_parquet", "duckdb", "sql", rotulo_entrada, "parquet", tam_total_in, tam_pq, linhas, colunas, dt, pico_memoria_mb(), f"parquet {tam_pq:.2f}MB")
-
-    if fmt_out in ("csv", "ambos"):
-        arq_csv = SAIDA_CRUZADA_SEM_EXT.with_suffix(".csv")
-        arq_csv_sql = str(arq_csv).replace("\\", "/")
-        t0 = time.perf_counter()
-        con.execute(f"COPY tmp_cruzada TO '{arq_csv_sql}' (FORMAT CSV, HEADER TRUE);")
-        dt = time.perf_counter() - t0
-        tam_csv = tamanho_arquivo_mb(arq_csv)
-        _log_etapa("escrita_saida_csv", "duckdb", "sql", rotulo_entrada, "csv", tam_total_in, tam_csv, linhas, colunas, dt, pico_memoria_mb(), f"csv {tam_csv:.2f}MB")
+        if fmt_out in ("csv", "ambos"):
+            arq_csv = SAIDA_CRUZADA_SEM_EXT.with_suffix(".csv")
+            arq_csv_sql = str(arq_csv).replace("\\", "/")
+            with medir_bloco() as m_csv:
+                con.execute(f"COPY tmp_cruzada TO '{arq_csv_sql}' (FORMAT CSV, HEADER TRUE);")
+            tam_csv = tamanho_arquivo_mb(arq_csv)
+            _log_etapa(
+                "escrita_saida_csv", "duckdb", "sql", rotulo_entrada, "csv",
+                tam_total_in, tam_csv, linhas, colunas,
+                m_csv.tempo_s, m_csv.pico_mem_mb, m_csv.mem_fim_mb, m_csv.delta_mem_mb, f"csv {tam_csv:.2f}MB"
+            )
+    finally:
+        con.close()
 
 
 def main() -> None:
