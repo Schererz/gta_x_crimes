@@ -24,12 +24,19 @@ ORDEM_COLUNAS = [
     "colunas_saida",
     "tempo_s",
     "pico_mem_mb",
+    "mem_fim_mb",
+    "delta_mem_mb",
 ]
+
+
+def _mem_atual_mb() -> float:
+    info = psutil.Process().memory_info()
+    return round(info.rss / (1024 * 1024), 2)
 
 
 def pico_memoria_mb() -> float:
     info = psutil.Process().memory_info()
-    # peak_wset captura o pico de working set no Windows; rss serve de fallback nos demais SOs
+    # peak_wset e o pico acumulado do processo no Windows; rss serve de fallback em outros SOs
     pico_bytes = getattr(info, "peak_wset", info.rss)
     return round(pico_bytes / (1024 * 1024), 2)
 
@@ -58,16 +65,21 @@ def tamanho_arquivo_mb(caminho: Path | str | list[Path | str] | None) -> float |
 class ResultadoMedicao:
     tempo_s: float = 0.0
     pico_mem_mb: float = 0.0
+    mem_fim_mb: float = 0.0
+    delta_mem_mb: float = 0.0
 
 
 @contextmanager
 def medir_bloco() -> Iterator[ResultadoMedicao]:
     res = ResultadoMedicao()
+    mem_inicio = _mem_atual_mb()
     inicio = time.perf_counter()
     try:
         yield res
     finally:
         res.tempo_s = round(time.perf_counter() - inicio, 4)
+        res.mem_fim_mb = _mem_atual_mb()
+        res.delta_mem_mb = round(res.mem_fim_mb - mem_inicio, 2)
         res.pico_mem_mb = pico_memoria_mb()
 
 
@@ -89,6 +101,8 @@ def registrar_benchmark(
     formato_saida: str = "-",
     tamanho_entrada_mb: float | None = None,
     tamanho_saida_mb: float | None = None,
+    mem_fim_mb: float | None = None,
+    delta_mem_mb: float | None = None,
     caminho_log: Path = LOG_BENCH_CSV,
 ) -> pl.DataFrame:
     caminho_log.parent.mkdir(parents=True, exist_ok=True)
@@ -107,6 +121,8 @@ def registrar_benchmark(
             "colunas_saida": [int(colunas_saida)],
             "tempo_s": [round(float(tempo_s), 4)],
             "pico_mem_mb": [float(pico_mem_mb)],
+            "mem_fim_mb": pl.Series([mem_fim_mb], dtype=pl.Float64),
+            "delta_mem_mb": pl.Series([delta_mem_mb], dtype=pl.Float64),
         }
     )
 
