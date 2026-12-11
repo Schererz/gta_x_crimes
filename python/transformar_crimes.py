@@ -103,7 +103,12 @@ def _ler_brutos_polars(arquivos: list[Path], engine: str) -> pl.DataFrame:
         if arq.suffix.lower() == ".parquet":
             lf = pl.scan_parquet(arq)
         elif arq.suffix.lower() == ".csv":
-            lf = pl.scan_csv(arq, infer_schema_length=10_000)
+            lf = pl.scan_csv(
+                arq,
+                infer_schema_length=10_000,
+                null_values=["NA", ""],
+                schema_overrides={"zip_code": pl.String},
+            )
         else:
             raise ValueError(f"Extensão não suportada: {arq.suffix}")
         frames.append(lf.collect(engine=engine))

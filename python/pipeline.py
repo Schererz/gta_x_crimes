@@ -3,7 +3,7 @@ import argparse
 import cruzar_crimes_gtav
 import gerar_graficos
 import graficos_por_crime
-import graficos_sazonalidades
+import graficos_sazonalidade
 import inspect_crimes
 import transformar_crimes
 
@@ -54,10 +54,10 @@ def executar_pipeline(
                 graficos_por_crime.plotar_crime_4_linhas(df_base, col_crime, titulo, ano_gta)
 
         elif atual == "sazonalidade":
-            graficos_sazonalidades.PASTA_FIG.mkdir(parents=True, exist_ok=True)
-            mensal = graficos_sazonalidades.preparar_mensal_us(entrada)
-            graficos_sazonalidades.plotar_tres_anos_separados(mensal)
-            graficos_sazonalidades.plotar_sobreposto_6_linhas(mensal)
+            graficos_sazonalidade.PASTA_FIG.mkdir(parents=True, exist_ok=True)
+            mensal = graficos_sazonalidade.preparar_mensal_us(entrada)
+            graficos_sazonalidade.plotar_tres_anos_separados(mensal)
+            graficos_sazonalidade.plotar_sobreposto_6_linhas(mensal)
 
         elif atual == "inspecionar":
             arquivos, fmt_rotulo = inspect_crimes._resolver_arquivos_crimes(entrada, inspect_crimes.ANOS_PADRAO)

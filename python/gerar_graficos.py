@@ -126,24 +126,34 @@ def plotar_benchmarks() -> None:
 
     print("\n=== RESUMO BENCHMARKS (MÉDIA) ===")
     print(resumo)
+    resumo_plot = (
+        resumo.with_columns(
+            (pl.col("etapa") + " [" + pl.col("config") + "]").alias("rotulo")
+        )
+        .sort("tempo_medio_s", descending=False)
+    )
 
-    etapas = resumo["etapa"].unique().to_list()
-    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    rotulos = resumo_plot["rotulo"].to_list()
+    tempos = resumo_plot["tempo_medio_s"].to_list()
+    mems = resumo_plot["mem_media_mb"].to_list()
+    pos = range(len(rotulos))
 
-    for etapa in etapas:
-        sub = resumo.filter(pl.col("etapa") == etapa)
-        axes[0].bar(sub["config"].to_list(), sub["tempo_medio_s"].to_list(), alpha=0.8, label=etapa)
-        axes[1].bar(sub["config"].to_list(), sub["mem_media_mb"].to_list(), alpha=0.8, label=etapa)
+    altura_fig = max(5.5, len(rotulos) * 0.48)
+    fig, axes = plt.subplots(1, 2, figsize=(15, altura_fig))
 
-    axes[0].set_title("Tempo médio de execução (s)")
-    axes[0].set_ylabel("Segundos")
-    axes[0].tick_params(axis="x", rotation=25)
-    axes[0].legend()
+    barras_t = axes[0].barh(list(pos), tempos, color="#2b6cb0")
+    axes[0].set_yticks(list(pos))
+    axes[0].set_yticklabels(rotulos)
+    axes[0].set_xlabel("Tempo médio (s)")
+    axes[0].set_title("Tempo médio por etapa")
+    axes[0].bar_label(barras_t, fmt="%.3fs", padding=4)
 
-    axes[1].set_title("Pico médio de memória (MB)")
-    axes[1].set_ylabel("MB")
-    axes[1].tick_params(axis="x", rotation=25)
-    axes[1].legend()
+    barras_m = axes[1].barh(list(pos), mems, color="#d97706")
+    axes[1].set_yticks(list(pos))
+    axes[1].set_yticklabels(rotulos)
+    axes[1].set_xlabel("Pico médio de memória (MB)")
+    axes[1].set_title("Pico médio de memória por etapa")
+    axes[1].bar_label(barras_m, fmt="%.1f MB", padding=4)
 
     plt.tight_layout()
     plt.savefig(PASTA_FIG / "01_benchmarks_tempo_memoria.png", dpi=150)
