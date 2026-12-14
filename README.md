@@ -1,92 +1,58 @@
-# Benchmark de estudo: Polars (memória e streaming) x DuckDB
+# Benchmark enxuto: Polars (memoria e streaming) x DuckDB
 
-Lê, transforma e grava CSV e Parquet com dados de crimes dos EUA (2012-2014) e Google Trends,
-medindo tempo, pico de memória e a razão entre as ferramentas.
+Le, transforma e grava CSV e Parquet, medindo tempo e pico de memoria.
 
-Não é da área de tecnologia? Leia [o projeto para leigos](docs/para_leigos.md).
+## Rodar (Windows, com a .venv ativada)
 
-## 1. Preparar (Windows + VS Code, uma vez só)
+    python -m pip install -r requirements.txt
+    python -m pytest
+    python -m bench --rapido     # 1 ano, 1 repeticao: so confere se funciona
+    python -m bench              # medicao completa (comando principal)
+    python -m bench outro.yaml   # usa outra configuracao
+    python -m bench --help       # mostra as opcoes
+    ruff check .                 # aponta problemas no codigo
 
-1. Instale o Python 3.11 ou mais novo (64 bits), de python.org.
-2. No VS Code: **File > Open Folder** e escolha a pasta do projeto (a que tem `pyproject.toml`).
-3. Abra o terminal (**Terminal > New Terminal**). Se ele for PowerShell, escolha
-   **Command Prompt** na seta ao lado do `+`, para a ativação abaixo funcionar sem mudar a
-   política de execução do Windows.
-4. Crie o ambiente virtual e instale:
+Os dados ficam em `data\raw` (os nomes estao no `config.yaml`).
 
-       py -m venv .venv
-       .venv\Scripts\activate.bat
-       pip install -r requirements.txt
+## Os quatro motores
 
-5. **Ctrl+Shift+P > Python: Select Interpreter** e escolha o de `.venv`.
-
-Nas próximas vezes, basta abrir o terminal e rodar `.venv\Scripts\activate.bat`.
-
-## 2. Colocar os dados em `data\raw`
-
-Os dados não vão para o repositório. Os nomes esperados são:
-
-| Arquivo | Conteúdo |
+| Motor | O que e |
 |---|---|
-| `offenses_known_monthly_2012.csv`, `..._2013.csv`, `..._2014.csv` | crimes, CSV |
-| `offenses_known_monthly_2012.parquet`, `..._2013.parquet`, `..._2014.parquet` | os mesmos, Parquet |
-| `trends_gtav_mensal_2012_2014.csv` | colunas `"Time","GTA V"`, um valor por mês |
-| `trends_gtav_estados_2012_2014.csv` | colunas `"Region","GTA V"`, um valor por estado |
+| `polars_memoria` | Polars lazy: monta o resultado inteiro na memoria e depois grava |
+| `polars_streaming` | Polars processando em pedacos e gravando direto |
+| `duckdb` | DuckDB com o comportamento padrao |
+| `duckdb_sem_ordem` | DuckDB sem manter a ordem original das linhas |
 
-Arquivos antigos do Trends (`by_region_US_*`, `time_series_US_*`) não são usados e podem sair.
+### Por que o DuckDB pode gastar muita memoria ao gravar Parquet?
 
-## 3. Conferir o código (dados sintéticos, não precisa de `data\raw`)
+Com varias threads, ele monta varios blocos de saida ao mesmo tempo. Na `conversao` sao
+197 colunas, entao cada bloco e grande. Por padrao ele tambem mantem a ordem original das
+linhas, o que obriga a segurar dados na memoria ate chegar a vez deles.
 
-    pytest
-    ruff check .
-    ruff format --check .
+`duckdb_sem_ordem` desliga essa regra (`preserve_insertion_order=false`). O conteudo e o
+mesmo, mas as linhas podem sair em outra ordem. A conferencia ordena antes de comparar.
+Use essa opcao quando a ordem do arquivo nao importa. A diferenca deve aparecer mais em
+tarefas grandes; nas pequenas, pode ser quase nenhuma.
 
-## 4. Rodar o benchmark
+Nenhuma ferramenta gasta menos em tudo: o resultado depende da tarefa e do formato.
 
-**Antes de rodar, feche os CSVs de resultado** (`execucoes.csv`, `resumo.csv`) se estiverem
-abertos no Excel: ele bloqueia a gravação. O programa testa isso antes de medir e avisa.
+## Arquivos, na ordem para estudar
 
-Na raiz do projeto, com o ambiente ativado:
-
-    python -m bench --config config/benchmark_rapido.yaml
-
-Esse é o teste rápido (um ano, uma repetição), bom para ver se os dados estão no lugar.
-Os números dele não servem para comparar ferramentas. A medição de verdade é:
-
-    python -m bench --config config/benchmark.yaml
-
-Antes da rodada completa: feche programas pesados, ligue o notebook na tomada e deixe vários
-GB livres em disco (as saídas ficam em disco até a verificação terminar). Pastas
-sincronizadas (OneDrive, Dropbox) e antivírus examinando `outputs\` distorcem os tempos.
-
-## 5. Ver os resultados
-
-Ficam em `outputs\completo\` (ou `outputs\rapido\`):
-
-| Arquivo | Conteúdo |
+| Arquivo em `src/bench/` | O que faz |
 |---|---|
-| `relatorio.md` | resumo legível (no VS Code: **Ctrl+Shift+V**) |
-| `resumo.csv` | mediana, mínimo, máximo e razão por combinação |
-| `execucoes.csv` | cada processo medido |
-| `ambiente.json` | versões e máquina |
-| `graficos\` | tempo, memória, razões e crimes x interesse em GTA V |
+| `cenarios.py` | o que fazer com os dados (Polars e SQL) |
+| `motores.py` | como cada ferramenta executa |
+| `medicao.py` | cronometra uma execucao em processo separado |
+| `__main__.py` | le o YAML, roda tudo e monta o resumo |
+| `conferencia.py` | confere se as saidas sao iguais |
+| `graficos.py` | desenha os graficos |
 
-Cada linha tem um status: `ok`; `falhou` (o motor deu erro ou estourou o tempo);
-`divergente` (a saída não bate com a referência); `nao_verificado` (não havia outra saída
-para comparar). Só `ok` recebe razão. Uma nova rodada sobrescreve a pasta.
+## Resultados
 
-O terminal termina com código 0 se tudo está `ok`, 1 se não, e 2 se a configuração ou os
-dados de entrada são inválidos (a mensagem diz o que corrigir).
+Em `outputs\`: `resumo.csv` (mediana e proporcao), `medicoes.csv` e os graficos.
+Na coluna `conferencia`, `DIFERENTE` ou `falhou` quer dizer que a proporcao nao vale.
+O pico de memoria inclui o Python e a biblioteca carregada.
 
-## 6. Ajustar
-
-Edite `config\benchmark.yaml`: `cenarios`, `motores`, formatos, `referencia` (base das
-razões), `aquecimento`, `repeticoes`, `threads` (`auto` usa todos os processadores),
-`timeout_s`, `manter_saidas` (`true` ou `false`) e as opções de Parquet. Em `dados`,
-`estados_fora_do_grafico` (padrão `["FL"]`) tira estados só do gráfico nacional de crimes. O `benchmark_rapido.yaml` herda desse
-arquivo e só muda o que declara.
-
-Se faltar memória, o motor afetado aparece como `falhou`. Para rodar em partes, deixe um
-cenário por vez em `cenarios` e mude `saida` para não sobrescrever o resultado anterior.
-
-As decisões de projeto e as ressalvas sobre os dados estão em `docs/arquitetura.md`.
+A Florida fica fora so do grafico de crimes, porque informa quase tudo em dezembro.
+O interesse por estado e um valor unico para 2012-2014 (suposicao), sem antes e depois.
+Feche o `resumo.csv` no Excel antes de rodar de novo.

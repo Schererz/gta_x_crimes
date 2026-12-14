@@ -1,0 +1,19 @@
+anos: [2012, 2013, 2014]
+estados_excluidos: [CZ, DC, GU, "NA", PR]
+# A Florida informa quase tudo em dezembro. Sai so do grafico, nao do benchmark.
+fora_do_grafico: [FL]
+
+# O Parquet de crimes define os tipos usados tambem na leitura do CSV.
+dados:
+  crimes: data/raw/offenses_known_monthly_{ano}.{formato}
+  trends_mensal: data/raw/trends_gtav_mensal_2012_2014.csv
+  trends_estados: data/raw/trends_gtav_estados_2012_2014.csv
+
+cenarios: [agregacao, conversao, cruzamento]
+motores: [polars_memoria, polars_streaming, duckdb, duckdb_sem_ordem]
+entradas: [csv, parquet]
+saidas: [csv, parquet]
+referencia: polars_memoria   # base da proporcao e da conferencia
+repeticoes: 5
+threads: 4
+pasta_saida: outputs

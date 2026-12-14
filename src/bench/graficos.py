@@ -7,27 +7,38 @@ import matplotlib
 
 matplotlib.use("Agg")  # sem janela: funciona igual no terminal do Windows e no Linux
 
-import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.pyplot as plt
 
 # Cor fixa por motor (paleta validada para daltonismo); o rotulo de valor complementa a cor.
 CORES_MOTOR = {
     "polars_memoria": "#257de0",
     "polars_streaming": "#f47230",
     "duckdb": "#00b894",
+    "duckdb_sem_ordem": "#8e5bd9",
 }
 TINTA, TINTA_SUAVE, GRADE = "#191919", "#666666", "#e4e4e4"
 LANCAMENTO_GTA_V = date(2013, 9, 1)  # lancado em 17/09/2013; os dados sao mensais
 
 METRICAS = (
     (
-        "tempo_s_mediana",
+        "tempo_s",
         "tempo.png",
         "Tempo, mediana em segundos (barras finas: min-max)",
         "{:.2f}",
     ),
-    ("pico_mb_mediana", "memoria.png", "Pico de memoria do processo, mediana em MiB", "{:.0f}"),
-    ("razao_tempo", "razao_tempo.png", "Razao de tempo contra a referencia (1 = igual)", "{:.2f}"),
-    ("razao_pico", "razao_pico.png", "Razao de pico de memoria contra a referencia", "{:.2f}"),
+    ("pico_mb", "memoria.png", "Pico de memoria do processo, mediana em MiB", "{:.0f}"),
+    (
+        "proporcao_tempo",
+        "razao_tempo.png",
+        "Razao de tempo contra a referencia (1 = igual)",
+        "{:.2f}",
+    ),
+    (
+        "proporcao_memoria",
+        "razao_pico.png",
+        "Razao de pico de memoria contra a referencia",
+        "{:.2f}",
+    ),
 )
 
 
@@ -41,17 +52,17 @@ def _estilizar(eixo) -> None:
 
 def _painel(eixo, linhas: list[dict], metrica: str, formato: str) -> None:
     """Barras agrupadas por caminho entrada->saida, uma cor por motor."""
-    rotas = list(dict.fromkeys((x["formato_entrada"], x["formato_saida"]) for x in linhas))
+    rotas = list(dict.fromkeys((x["entrada"], x["saida"]) for x in linhas))
     motores = [m for m in CORES_MOTOR if any(x["motor"] == m for x in linhas)]
     largura = 0.8 / len(motores)
     topo = max((x.get("tempo_s_max" if "tempo_s" in metrica else metrica) or 0) for x in linhas)
     for x in linhas:
-        posicao = rotas.index((x["formato_entrada"], x["formato_saida"]))
+        posicao = rotas.index((x["entrada"], x["saida"]))
         posicao += (motores.index(x["motor"]) - (len(motores) - 1) / 2) * largura
         valor = x[metrica]
-        if valor is None or x["status"] not in ("ok", "nao_verificado"):
+        if valor is None or x["conferencia"] not in ("ok", "referencia"):
             eixo.annotate(
-                x["status"] if x["status"] != "ok" else "sem razao",
+                x["conferencia"] if x["conferencia"] not in ("ok", "referencia") else "sem razao",
                 (posicao, 0),
                 xytext=(0, 3),
                 textcoords="offset points",
@@ -64,7 +75,7 @@ def _painel(eixo, linhas: list[dict], metrica: str, formato: str) -> None:
             continue
         eixo.bar(posicao, valor, largura * 0.9, color=CORES_MOTOR[x["motor"]])
         alto = valor
-        if metrica == "tempo_s_mediana":
+        if metrica == "tempo_s":
             alto = x["tempo_s_max"]
             eixo.vlines(posicao, x["tempo_s_min"], alto, color=TINTA, linewidth=1)
         eixo.annotate(
@@ -83,7 +94,8 @@ def _painel(eixo, linhas: list[dict], metrica: str, formato: str) -> None:
     _estilizar(eixo)
 
 
-def desempenho(resumo: list[dict], destino: Path) -> list[Path]:
+def desempenho(tabela, destino: Path) -> list[Path]:
+    resumo = tabela.to_dicts()
     destino.mkdir(parents=True, exist_ok=True)
     cenarios = list(dict.fromkeys(x["cenario"] for x in resumo))
     motores = [m for m in CORES_MOTOR if any(x["motor"] == m for x in resumo)]
@@ -99,10 +111,12 @@ def desempenho(resumo: list[dict], destino: Path) -> list[Path]:
         for eixo, cenario in zip(eixos[:, 0], cenarios, strict=True):
             _painel(eixo, [x for x in resumo if x["cenario"] == cenario], metrica, formato)
             eixo.set_title(f"{cenario} (escala propria)", loc="left", color=TINTA, fontsize=10)
-            if metrica.startswith("razao"):
+            if metrica.startswith("proporcao"):
                 eixo.axhline(1, color=TINTA_SUAVE, linewidth=1, linestyle="--")
         legenda = [plt.Rectangle((0, 0), 1, 1, color=CORES_MOTOR[m]) for m in motores]
-        figura.legend(legenda, motores, loc="outside lower center", ncols=3, frameon=False)
+        figura.legend(
+            legenda, motores, loc="outside lower center", ncols=len(motores), frameon=False
+        )
         figura.suptitle(titulo, x=0.01, ha="left", color=TINTA)
         figura.savefig(destino / nome, dpi=130)
         plt.close(figura)
@@ -122,7 +136,7 @@ def serie_mensal(saida_cruzamento: Path, fora: tuple[str, ...]):
         df.group_by("date")
         .agg(
             pl.col("actual_index_total").filter(~pl.col("state_abb").is_in(list(fora))).sum(),
-            pl.col("gta_interesse_mes").first(),
+            pl.col("interesse_mes").first(),
         )
         .sort("date")
         .with_columns(pl.col("date").str.to_date("%Y-%m-%d"))
@@ -147,7 +161,7 @@ def _nota(fora: tuple[str, ...]) -> str:
     return "\n".join(linhas)
 
 
-def crimes_e_interesse(saida_cruzamento: Path, destino: Path, fora: tuple[str, ...]) -> Path:
+def crimes_e_gta(saida_cruzamento: Path, destino: Path, fora: tuple[str, ...]) -> Path:
     """Dois paineis com o mesmo eixo de tempo (nunca dois eixos Y sobrepostos)."""
     destino.mkdir(parents=True, exist_ok=True)
     mensal = serie_mensal(saida_cruzamento, fora)
@@ -164,7 +178,7 @@ def crimes_e_interesse(saida_cruzamento: Path, destino: Path, fora: tuple[str, .
         ),
         (
             interesse,
-            mensal["gta_interesse_mes"].to_list(),
+            mensal["interesse_mes"].to_list(),
             'Interesse de busca por "GTA V" (Google Trends EUA, mensal, 0-100 no periodo)',
         ),
     )

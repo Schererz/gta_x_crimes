@@ -1,7 +1,0 @@
-# Teste rapido: um ano, uma repeticao. Herda o resto de benchmark.yaml.
-estende: benchmark.yaml
-saida: outputs/rapido
-dados:
-  anos: [2012]
-execucao:
-  repeticoes: 1

@@ -1,1 +1,1 @@
-"""Nucleo generico do benchmark. Nao importa Polars nem DuckDB no nivel do pacote."""
+"""Benchmark de estudo: Polars (memoria e streaming) x DuckDB."""
