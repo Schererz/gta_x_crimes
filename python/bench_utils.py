@@ -1,7 +1,9 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import os
 from pathlib import Path
+import sys
 import time
 from typing import Iterator
 
@@ -9,8 +11,9 @@ import polars as pl
 import psutil
 
 RAIZ = Path(__file__).resolve().parent.parent
-PASTA_BENCHMARK = RAIZ / "outputs" / "benchmark"
-LOG_BENCH_CSV = PASTA_BENCHMARK / "historico_benchmarks.csv"
+PASTA_PROC = RAIZ / "data" / "processed"
+PASTA_BENCHMARK = PASTA_PROC
+LOG_BENCH_CSV = PASTA_PROC / "historico_benchmarks.csv"
 
 ORDEM_COLUNAS = [
     "timestamp_utc",
@@ -29,6 +32,23 @@ ORDEM_COLUNAS = [
     "delta_mem_mb",
 ]
 
+ESQUEMA_BENCHMARK: dict[str, pl.DataType] = {
+    "timestamp_utc": pl.Utf8,
+    "etapa": pl.Utf8,
+    "ferramenta": pl.Utf8,
+    "modo": pl.Utf8,
+    "formato_entrada": pl.Utf8,
+    "formato_saida": pl.Utf8,
+    "tamanho_entrada_mb": pl.Float64,
+    "tamanho_saida_mb": pl.Float64,
+    "linhas_saida": pl.Int64,
+    "colunas_saida": pl.Int64,
+    "tempo_s": pl.Float64,
+    "pico_mem_mb": pl.Float64,
+    "mem_fim_mb": pl.Float64,
+    "delta_mem_mb": pl.Float64,
+}
+
 
 def _mem_atual_mb() -> float:
     info = psutil.Process().memory_info()
@@ -37,9 +57,21 @@ def _mem_atual_mb() -> float:
 
 def pico_memoria_mb() -> float:
     info = psutil.Process().memory_info()
-    # peak_wset e o pico acumulado do processo no Windows; rss serve de fallback em outros SOs
-    pico_bytes = getattr(info, "peak_wset", info.rss)
-    return round(pico_bytes / (1024 * 1024), 2)
+    peak_wset = getattr(info, "peak_wset", None)
+    if peak_wset is not None and peak_wset > 0:
+        return round(peak_wset / (1024 * 1024), 2)
+
+    if os.name == "posix":
+        try:
+            import resource
+
+            maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            divisor = 1.0 if sys.platform == "darwin" else 1024.0
+            return round((maxrss * divisor) / (1024 * 1024), 2)
+        except Exception:
+            pass
+
+    return round(info.rss / (1024 * 1024), 2)
 
 
 def tamanho_arquivo_mb(caminho: Path | str | list[Path | str] | None) -> float | None:
@@ -84,10 +116,26 @@ def medir_bloco() -> Iterator[ResultadoMedicao]:
         res.pico_mem_mb = pico_memoria_mb()
 
 
-def _ordenar_colunas(df: pl.DataFrame) -> pl.DataFrame:
-    principais = [c for c in ORDEM_COLUNAS if c in df.columns]
-    extras = [c for c in df.columns if c not in ORDEM_COLUNAS]
-    return df.select(principais + extras)
+def _normalizar_df_benchmark(df: pl.DataFrame) -> pl.DataFrame:
+    colunas_presentes = set(df.columns)
+    expressoes: list[pl.Expr] = []
+
+    for col, dtype in ESQUEMA_BENCHMARK.items():
+        if col in colunas_presentes:
+            expressoes.append(pl.col(col).cast(dtype, strict=False).alias(col))
+        else:
+            expressoes.append(pl.lit(None, dtype=dtype).alias(col))
+
+    extras = [pl.col(c) for c in df.columns if c not in ESQUEMA_BENCHMARK]
+    return df.select(expressoes + extras)
+
+
+def carregar_historico_benchmarks(caminho_log: Path = LOG_BENCH_CSV) -> pl.DataFrame:
+    if not caminho_log.exists():
+        return pl.DataFrame(schema=ESQUEMA_BENCHMARK)
+
+    df = pl.read_csv(caminho_log, infer_schema_length=10_000)
+    return _normalizar_df_benchmark(df)
 
 
 def registrar_benchmark(
@@ -107,32 +155,30 @@ def registrar_benchmark(
     caminho_log: Path = LOG_BENCH_CSV,
 ) -> pl.DataFrame:
     caminho_log.parent.mkdir(parents=True, exist_ok=True)
+    arquivo_existe = caminho_log.exists() and caminho_log.stat().st_size > 0
 
-    nova_linha = pl.DataFrame(
-        {
-            "timestamp_utc": [datetime.now(timezone.utc).isoformat()],
-            "etapa": [etapa],
-            "ferramenta": [ferramenta],
-            "modo": [modo],
-            "formato_entrada": [formato_entrada],
-            "formato_saida": [formato_saida],
-            "tamanho_entrada_mb": pl.Series([tamanho_entrada_mb], dtype=pl.Float64),
-            "tamanho_saida_mb": pl.Series([tamanho_saida_mb], dtype=pl.Float64),
-            "linhas_saida": [int(linhas_saida)],
-            "colunas_saida": [int(colunas_saida)],
-            "tempo_s": [round(float(tempo_s), 4)],
-            "pico_mem_mb": [float(pico_mem_mb)],
-            "mem_fim_mb": pl.Series([mem_fim_mb], dtype=pl.Float64),
-            "delta_mem_mb": pl.Series([delta_mem_mb], dtype=pl.Float64),
-        }
+    nova_linha = _normalizar_df_benchmark(
+        pl.DataFrame(
+            {
+                "timestamp_utc": [datetime.now(timezone.utc).isoformat()],
+                "etapa": [etapa],
+                "ferramenta": [ferramenta],
+                "modo": [modo],
+                "formato_entrada": [formato_entrada],
+                "formato_saida": [formato_saida],
+                "tamanho_entrada_mb": pl.Series([tamanho_entrada_mb], dtype=pl.Float64),
+                "tamanho_saida_mb": pl.Series([tamanho_saida_mb], dtype=pl.Float64),
+                "linhas_saida": [int(linhas_saida)],
+                "colunas_saida": [int(colunas_saida)],
+                "tempo_s": [round(float(tempo_s), 4)],
+                "pico_mem_mb": [float(pico_mem_mb)],
+                "mem_fim_mb": pl.Series([mem_fim_mb], dtype=pl.Float64),
+                "delta_mem_mb": pl.Series([delta_mem_mb], dtype=pl.Float64),
+            }
+        )
     )
 
-    if caminho_log.exists():
-        df_hist = pl.read_csv(caminho_log)
-        df_total = pl.concat([df_hist, nova_linha], how="diagonal_relaxed")
-    else:
-        df_total = nova_linha
+    with open(caminho_log, mode="a", encoding="utf-8", newline="") as fh:
+        nova_linha.write_csv(fh, include_header=not arquivo_existe)
 
-    df_total = _ordenar_colunas(df_total)
-    df_total.write_csv(caminho_log)
-    return df_total
+    return nova_linha

@@ -3,242 +3,156 @@ from pathlib import Path
 
 import polars as pl
 
-from bench_utils import medir_bloco, registrar_benchmark, tamanho_arquivo_mb
-
-RAIZ = Path(__file__).resolve().parent.parent
-PASTA_RAW = RAIZ / "data" / "raw"
-
-ANOS_PADRAO = [2012, 2013, 2014]
-
-
-def _resolver_arquivos_crimes(formato: str, anos: list[int]) -> tuple[list[Path], str]:
-    fmt = formato.lower()
-    encontrados: list[Path] = []
-    formatos_usados: set[str] = set()
-
-    for ano in anos:
-        arq_pq = PASTA_RAW / f"offenses_known_monthly_{ano}.parquet"
-        arq_csv = PASTA_RAW / f"offenses_known_monthly_{ano}.csv"
-
-        if fmt == "parquet":
-            if not arq_pq.exists():
-                raise FileNotFoundError(f"Arquivo Parquet não encontrado: {arq_pq}")
-            encontrados.append(arq_pq)
-            formatos_usados.add("parquet")
-        elif fmt == "csv":
-            if not arq_csv.exists():
-                raise FileNotFoundError(f"Arquivo CSV não encontrado: {arq_csv}")
-            encontrados.append(arq_csv)
-            formatos_usados.add("csv")
-        elif fmt == "auto":
-            if arq_pq.exists():
-                encontrados.append(arq_pq)
-                formatos_usados.add("parquet")
-            elif arq_csv.exists():
-                encontrados.append(arq_csv)
-                formatos_usados.add("csv")
-            else:
-                raise FileNotFoundError(
-                    f"Nenhum arquivo encontrado para {ano} em '{arq_pq}' ou '{arq_csv}'."
-                )
-        else:
-            raise ValueError(f"Formato inválido: {formato}")
-
-    rotulo_fmt = "+".join(sorted(formatos_usados)) if formatos_usados else fmt
-    return encontrados, rotulo_fmt
-
-
-def _scan_arquivo(arq: Path) -> pl.LazyFrame:
-    if arq.suffix.lower() == ".parquet":
-        return pl.scan_parquet(arq)
-    if arq.suffix.lower() == ".csv":
-        return pl.scan_csv(arq, infer_schema_length=10_000)
-    raise ValueError(f"Extensão não suportada: {arq.suffix}")
-
-
-def _scan_lista(arquivos: list[Path]) -> pl.LazyFrame:
-    frames = [_scan_arquivo(arq) for arq in arquivos]
-    if len(frames) == 1:
-        return frames[0]
-    return pl.concat(frames, how="diagonal_relaxed")
-
-
-def _registrar_etapa(
-    etapa: str,
-    modo: str,
-    formato_entrada: str,
-    tam_entrada_mb: float | None,
-    linhas: int,
-    colunas: int,
-    tempo_s: float,
-    pico_mem_mb: float,
-    mem_fim_mb: float | None = None,
-    delta_mem_mb: float | None = None,
-) -> None:
-    registrar_benchmark(
-        etapa=etapa,
-        ferramenta="polars",
-        modo=modo,
-        formato_entrada=formato_entrada,
-        formato_saida="-",
-        tamanho_entrada_mb=tam_entrada_mb,
-        tamanho_saida_mb=None,
-        linhas_saida=linhas,
-        colunas_saida=colunas,
-        tempo_s=tempo_s,
-        pico_mem_mb=pico_mem_mb,
-        mem_fim_mb=mem_fim_mb,
-        delta_mem_mb=delta_mem_mb,
-    )
-    tam_str = f"{tam_entrada_mb:.2f} MB" if tam_entrada_mb is not None else "n/a"
-    delta_str = f" | delta={delta_mem_mb:+.2f}MB" if delta_mem_mb is not None else ""
-    print(f"[{etapa}] ({formato_entrada} | {tam_str}) -> {tempo_s:.4f}s | pico={pico_mem_mb:.2f}MB{delta_str}")
+from bench_utils import tamanho_arquivo_mb
+from data_common import (
+    ANOS_PADRAO,
+    CSV_SCHEMA_OVERRIDES_CRIMES,
+    executar_com_medicao_e_log,
+    normalizar_anos,
+    resolver_arquivos_crimes,
+    scan_arquivo_polars,
+    scan_lista_polars,
+)
 
 
 def bases(arquivos: list[Path], fmt_rotulo: str) -> None:
     tam_total_mb = tamanho_arquivo_mb(arquivos)
     schemas: dict[str, dict[str, str]] = {}
+    contagens: list[tuple[str, int, int]] = []
 
-    with medir_bloco() as m_leitura:
-        contagens: list[tuple[str, int, int]] = []
+    def _ler_contagens() -> tuple[int, int]:
+        schemas.clear()
+        contagens.clear()
         for arq in arquivos:
-            lf = _scan_arquivo(arq)
+            lf = scan_arquivo_polars(arq, schema_overrides=CSV_SCHEMA_OVERRIDES_CRIMES)
             schema = lf.collect_schema()
-            qtd_linhas = lf.select(pl.len().alias("n")).collect().item()
+            qtd_linhas = int(lf.select(pl.len().alias("n")).collect().item())
             schemas[arq.name] = {col: str(dtype) for col, dtype in schema.items()}
-            contagens.append((arq.name, int(qtd_linhas), len(schema)))
+            contagens.append((arq.name, qtd_linhas, len(schema)))
+        total = sum(x[1] for x in contagens)
+        ncols = contagens[0][2] if contagens else 0
+        return total, ncols
 
-    total_linhas = sum(x[1] for x in contagens)
-    qtd_cols = contagens[0][2] if contagens else 0
-    _registrar_etapa(
-        "leitura_inspecao_bases", "scan", fmt_rotulo, tam_total_mb, total_linhas, qtd_cols,
-        m_leitura.tempo_s, m_leitura.pico_mem_mb, m_leitura.mem_fim_mb, m_leitura.delta_mem_mb
+    executar_com_medicao_e_log(
+        etapa="leitura_inspecao_bases",
+        ferramenta="polars",
+        modo="scan",
+        formato_entrada=fmt_rotulo,
+        formato_saida="-",
+        tam_entrada_mb=tam_total_mb,
+        fn_acao=_ler_contagens,
+        fn_dimensoes=lambda dims: dims,
     )
 
-    with medir_bloco() as m_analise:
-        for nome, qtd_linhas, ncols in contagens:
-            print(f"- {nome}: {qtd_linhas:,} linhas | {ncols} colunas")
+    for nome, qtd_linhas, ncols in contagens:
+        print(f"- {nome}: {qtd_linhas:,} linhas | {ncols} colunas")
 
-        nomes_arquivos = list(schemas.keys())
-        base_cols = set(schemas[nomes_arquivos[0]].keys())
-        iguais = all(set(schemas[k].keys()) == base_cols for k in nomes_arquivos[1:])
-        print(f"Mesmas colunas nos arquivos? {iguais}")
-
-    _registrar_etapa(
-        "analise_inspecao_bases", "inspect", fmt_rotulo, tam_total_mb, total_linhas, qtd_cols,
-        m_analise.tempo_s, m_analise.pico_mem_mb, m_analise.mem_fim_mb, m_analise.delta_mem_mb
-    )
+    nomes_arquivos = list(schemas.keys())
+    base_cols = set(schemas[nomes_arquivos[0]].keys())
+    iguais = all(set(schemas[k].keys()) == base_cols for k in nomes_arquivos[1:])
+    print(f"Mesmas colunas nos arquivos? {iguais}")
 
 
 def chaves(arquivos: list[Path], fmt_rotulo: str) -> None:
     tam_total_mb = tamanho_arquivo_mb(arquivos)
 
-    with medir_bloco() as m_leitura:
-        df = _scan_lista(arquivos).select("year", "month", "date", "state_abb", "state").collect()
-
-    _registrar_etapa(
-        "leitura_inspecao_chaves", "collect", fmt_rotulo, tam_total_mb, df.height, df.width,
-        m_leitura.tempo_s, m_leitura.pico_mem_mb, m_leitura.mem_fim_mb, m_leitura.delta_mem_mb
+    df: pl.DataFrame = executar_com_medicao_e_log(
+        etapa="leitura_inspecao_chaves",
+        ferramenta="polars",
+        modo="collect",
+        formato_entrada=fmt_rotulo,
+        formato_saida="-",
+        tam_entrada_mb=tam_total_mb,
+        fn_acao=lambda: scan_lista_polars(arquivos, schema_overrides=CSV_SCHEMA_OVERRIDES_CRIMES)
+        .select("year", "month", "date", "state_abb", "state")
+        .collect(),
     )
 
-    with medir_bloco() as m_analise:
-        print("Anos distintos:")
-        print(df.select("year").unique().sort("year"))
+    print("Anos distintos:")
+    print(df.select("year").unique().sort("year"))
 
-        print("\nAmostra de year, month, date, state_abb, state:")
-        print(df.select("year", "month", "date", "state_abb", "state").unique().head(15))
+    print("
+Amostra de year, month, date, state_abb, state:")
+    print(df.select("year", "month", "date", "state_abb", "state").unique().head(15))
 
-        qtd_estados = df.select(pl.col("state_abb").n_unique()).item()
-        print("\nEstados distintos (qtd):", qtd_estados)
-
-    _registrar_etapa(
-        "analise_inspecao_chaves", "inspect", fmt_rotulo, tam_total_mb, df.height, df.width,
-        m_analise.tempo_s, m_analise.pico_mem_mb, m_analise.mem_fim_mb, m_analise.delta_mem_mb
-    )
+    qtd_estados = df.select(pl.col("state_abb").n_unique()).item()
+    print("
+Estados distintos (qtd):", qtd_estados)
 
 
 def colunas(arquivos: list[Path], fmt_rotulo: str) -> None:
     tam_total_mb = tamanho_arquivo_mb([arquivos[0]])
+    schema = scan_arquivo_polars(arquivos[0], schema_overrides=CSV_SCHEMA_OVERRIDES_CRIMES).collect_schema()
 
-    with medir_bloco() as m_leitura:
-        schema = _scan_arquivo(arquivos[0]).collect_schema()
-
-    _registrar_etapa(
-        "leitura_inspecao_colunas", "schema", fmt_rotulo, tam_total_mb, 0, len(schema),
-        m_leitura.tempo_s, m_leitura.pico_mem_mb, m_leitura.mem_fim_mb, m_leitura.delta_mem_mb
+    executar_com_medicao_e_log(
+        etapa="leitura_inspecao_colunas",
+        ferramenta="polars",
+        modo="schema",
+        formato_entrada=fmt_rotulo,
+        formato_saida="-",
+        tam_entrada_mb=tam_total_mb,
+        fn_acao=lambda: schema,
+        fn_dimensoes=lambda _: (0, len(schema)),
     )
 
-    with medir_bloco() as m_analise:
-        print(f"Total de colunas ({len(schema)}) em {arquivos[0].name}:")
-        for col, tipo in schema.items():
-            print(f"  - {col}: {tipo}")
-
-    _registrar_etapa(
-        "analise_inspecao_colunas", "inspect", fmt_rotulo, tam_total_mb, 0, len(schema),
-        m_analise.tempo_s, m_analise.pico_mem_mb, m_analise.mem_fim_mb, m_analise.delta_mem_mb
-    )
+    print(f"Total de colunas ({len(schema)}) em {arquivos[0].name}:")
+    for col, tipo in schema.items():
+        print(f"  - {col}: {tipo}")
 
 
 def estados(arquivos: list[Path], fmt_rotulo: str) -> None:
     tam_total_mb = tamanho_arquivo_mb(arquivos)
 
-    with medir_bloco() as m_leitura:
-        df = _scan_lista(arquivos).select("year", "month", "date", "state_abb", "state", "actual_index_total").collect()
-
-    _registrar_etapa(
-        "leitura_inspecao_estados", "collect", fmt_rotulo, tam_total_mb, df.height, df.width,
-        m_leitura.tempo_s, m_leitura.pico_mem_mb, m_leitura.mem_fim_mb, m_leitura.delta_mem_mb
+    df: pl.DataFrame = executar_com_medicao_e_log(
+        etapa="leitura_inspecao_estados",
+        ferramenta="polars",
+        modo="collect",
+        formato_entrada=fmt_rotulo,
+        formato_saida="-",
+        tam_entrada_mb=tam_total_mb,
+        fn_acao=lambda: scan_lista_polars(arquivos, schema_overrides=CSV_SCHEMA_OVERRIDES_CRIMES)
+        .select("year", "month", "date", "state_abb", "state", "actual_index_total")
+        .collect(),
     )
 
-    with medir_bloco() as m_analise:
-        print("Valores distintos de state_abb e state:")
-        print(df.select("state_abb", "state").unique().sort("state_abb"))
+    print("Valores distintos de state_abb e state:")
+    print(df.select("state_abb", "state").unique().sort("state_abb"))
 
-        print("\nNulos nas colunas principais:")
-        print(
-            df.select(
-                pl.col("year").null_count().alias("null_year"),
-                pl.col("month").null_count().alias("null_month"),
-                pl.col("date").null_count().alias("null_date"),
-                pl.col("state_abb").null_count().alias("null_state_abb"),
-                pl.col("actual_index_total").null_count().alias("null_actual_index_total"),
-            )
+    print("
+Nulos nas colunas principais:")
+    print(
+        df.select(
+            pl.col("year").null_count().alias("null_year"),
+            pl.col("month").null_count().alias("null_month"),
+            pl.col("date").null_count().alias("null_date"),
+            pl.col("state_abb").null_count().alias("null_state_abb"),
+            pl.col("actual_index_total").null_count().alias("null_actual_index_total"),
         )
-
-    _registrar_etapa(
-        "analise_inspecao_estados", "inspect", fmt_rotulo, tam_total_mb, df.height, df.width,
-        m_analise.tempo_s, m_analise.pico_mem_mb, m_analise.mem_fim_mb, m_analise.delta_mem_mb
     )
 
 
 def codigos_estados(arquivos: list[Path], fmt_rotulo: str) -> None:
     tam_total_mb = tamanho_arquivo_mb(arquivos)
 
-    with medir_bloco() as m_leitura:
-        df = _scan_lista(arquivos).select("state_abb", "state").collect()
-
-    _registrar_etapa(
-        "leitura_inspecao_codigos_estados", "collect", fmt_rotulo, tam_total_mb, df.height, df.width,
-        m_leitura.tempo_s, m_leitura.pico_mem_mb, m_leitura.mem_fim_mb, m_leitura.delta_mem_mb
+    df: pl.DataFrame = executar_com_medicao_e_log(
+        etapa="leitura_inspecao_codigos_estados",
+        ferramenta="polars",
+        modo="collect",
+        formato_entrada=fmt_rotulo,
+        formato_saida="-",
+        tam_entrada_mb=tam_total_mb,
+        fn_acao=lambda: scan_lista_polars(arquivos, schema_overrides=CSV_SCHEMA_OVERRIDES_CRIMES)
+        .select("state_abb", "state")
+        .collect(),
     )
 
-    with medir_bloco() as m_analise:
-        df_estados = (
-            df.group_by("state_abb", "state")
-            .agg(pl.len().alias("qtd_linhas"))
-            .sort("state_abb")
-        )
-        with pl.Config(tbl_rows=60):
-            print(df_estados)
-
-    _registrar_etapa(
-        "analise_inspecao_codigos_estados", "inspect", fmt_rotulo, tam_total_mb, df_estados.height, df_estados.width,
-        m_analise.tempo_s, m_analise.pico_mem_mb, m_analise.mem_fim_mb, m_analise.delta_mem_mb
-    )
+    df_estados = df.group_by("state_abb", "state").agg(pl.len().alias("qtd_linhas")).sort("state_abb")
+    with pl.Config(tbl_rows=60):
+        print(df_estados)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Inspeção das bases de crimes (2012-2014).")
+    parser = argparse.ArgumentParser(description="Inspeção das bases de crimes.")
     parser.add_argument(
         "acao",
         choices=["bases", "chaves", "colunas", "estados", "codigos_estados", "tudo"],
@@ -261,7 +175,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    arquivos, fmt_rotulo = _resolver_arquivos_crimes(args.formato, args.anos)
+    anos_alvo = normalizar_anos(args.anos)
+    arquivos, fmt_rotulo = resolver_arquivos_crimes(args.formato, anos=anos_alvo)
 
     if args.acao == "bases":
         bases(arquivos, fmt_rotulo)
@@ -275,7 +190,9 @@ def main() -> None:
         codigos_estados(arquivos, fmt_rotulo)
     elif args.acao == "tudo":
         bases(arquivos, fmt_rotulo)
-        print("\n" + "=" * 50 + "\n")
+        print("
+" + "=" * 50 + "
+")
         chaves(arquivos, fmt_rotulo)
 
 

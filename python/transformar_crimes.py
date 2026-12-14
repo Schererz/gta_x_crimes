@@ -4,406 +4,273 @@ from pathlib import Path
 import duckdb
 import polars as pl
 
-from bench_utils import medir_bloco, registrar_benchmark, tamanho_arquivo_mb
+from bench_utils import tamanho_arquivo_mb
+from data_common import (
+    ANOS_PADRAO,
+    COLUNAS_CRIME,
+    CSV_SCHEMA_OVERRIDES_CRIMES,
+    FORA_ESCOPO_ESTADOS,
+    SAIDA_CRIMES_SEM_EXT,
+    executar_com_medicao_e_log,
+    normalizar_anos,
+    resolver_arquivos_crimes,
+    scan_lista_polars,
+    sql_leitura_duckdb,
+)
 
-RAIZ = Path(__file__).resolve().parent.parent
-PASTA_RAW = RAIZ / "data" / "raw"
-PASTA_PROC = RAIZ / "data" / "processed"
-
-ANOS_PADRAO = [2012, 2013, 2014]
-SAIDA_SEM_EXT = PASTA_PROC / "crimes_mensal_estado_2012_2014"
-FORA_ESCOPO_ESTADOS = ["CZ", "DC", "GU", "NA", "PR"]
-
-COLUNAS_CRIME = [
-    "actual_index_total",
-    "actual_index_violent",
-    "actual_index_property",
-    "actual_murder",
-    "actual_robbery_total",
-    "actual_assault_total",
-    "actual_burglary_total",
-    "actual_motor_vehicle_theft_total",
-    "actual_theft_total",
-]
+DUCKDB_SCHEMA_CRIMES_SQL = (
+    "{'zip_code': 'VARCHAR', 'state_abb': 'VARCHAR', "
+    "'state': 'VARCHAR', 'month': 'VARCHAR', 'date': 'VARCHAR'}"
+)
 
 
-def _resolver_arquivos_crimes(formato: str, anos: list[int] | None = None) -> tuple[list[Path], str]:
-    anos_alvo = anos or ANOS_PADRAO
-    fmt = formato.lower()
-    arquivos: list[Path] = []
-    formatos_usados: set[str] = set()
+def _plano_transformacao_polars(arquivos: list[Path], anos: list[int]) -> pl.LazyFrame:
+    lf = scan_lista_polars(arquivos, schema_overrides=CSV_SCHEMA_OVERRIDES_CRIMES)
 
-    for ano in anos_alvo:
-        arq_pq = PASTA_RAW / f"offenses_known_monthly_{ano}.parquet"
-        arq_csv = PASTA_RAW / f"offenses_known_monthly_{ano}.csv"
-
-        if fmt == "parquet":
-            if not arq_pq.exists():
-                raise FileNotFoundError(f"Arquivo Parquet não encontrado: {arq_pq}")
-            arquivos.append(arq_pq)
-            formatos_usados.add("parquet")
-        elif fmt == "csv":
-            if not arq_csv.exists():
-                raise FileNotFoundError(f"Arquivo CSV não encontrado: {arq_csv}")
-            arquivos.append(arq_csv)
-            formatos_usados.add("csv")
-        elif fmt == "auto":
-            if arq_pq.exists():
-                arquivos.append(arq_pq)
-                formatos_usados.add("parquet")
-            elif arq_csv.exists():
-                arquivos.append(arq_csv)
-                formatos_usados.add("csv")
-            else:
-                raise FileNotFoundError(
-                    f"Nenhum arquivo encontrado para {ano} em '{arq_pq}' ou '{arq_csv}'."
-                )
-        else:
-            raise ValueError(f"Formato de entrada inválido: {formato}")
-
-    rotulo_fmt = "+".join(sorted(formatos_usados)) if formatos_usados else fmt
-    return arquivos, rotulo_fmt
-
-
-def _log_etapa(
-    etapa: str,
-    ferramenta: str,
-    modo: str,
-    formato_entrada: str,
-    formato_saida: str,
-    tam_entrada_mb: float | None,
-    tam_saida_mb: float | None,
-    linhas: int,
-    colunas: int,
-    tempo_s: float,
-    pico_mem_mb: float,
-    mem_fim_mb: float | None = None,
-    delta_mem_mb: float | None = None,
-    detalhe: str = "",
-) -> None:
-    registrar_benchmark(
-        etapa=etapa,
-        ferramenta=ferramenta,
-        modo=modo,
-        formato_entrada=formato_entrada,
-        formato_saida=formato_saida,
-        tamanho_entrada_mb=tam_entrada_mb,
-        tamanho_saida_mb=tam_saida_mb,
-        linhas_saida=linhas,
-        colunas_saida=colunas,
-        tempo_s=tempo_s,
-        pico_mem_mb=pico_mem_mb,
-        mem_fim_mb=mem_fim_mb,
-        delta_mem_mb=delta_mem_mb,
+    return (
+        lf.with_columns(
+            pl.col("year").cast(pl.Int64, strict=False).alias("year"),
+            pl.col("month").cast(pl.Utf8).str.strip_chars().str.to_lowercase().alias("month"),
+            pl.col("date").cast(pl.Utf8).str.strip_chars().alias("date"),
+            pl.col("state_abb").cast(pl.Utf8).str.strip_chars().str.to_uppercase().alias("state_abb"),
+            pl.col("state").cast(pl.Utf8).str.strip_chars().str.to_lowercase().alias("state_norm"),
+        )
+        .filter(
+            pl.col("year").is_in(anos)
+            & pl.col("state_abb").is_not_null()
+            & (pl.col("state_abb") != "")
+            & (~pl.col("state_abb").is_in(FORA_ESCOPO_ESTADOS))
+        )
+        .with_columns(
+            *[pl.col(c).cast(pl.Int64, strict=False).fill_null(0).alias(c) for c in COLUNAS_CRIME]
+        )
+        .group_by("date", "year", "month", "state_abb")
+        .agg(
+            pl.col("state_norm").drop_nulls().first().alias("state"),
+            pl.len().cast(pl.Int64).alias("qtd_agencias_linhas"),
+            *[pl.col(c).sum().cast(pl.Int64).alias(c) for c in COLUNAS_CRIME],
+        )
+        .select(
+            "date",
+            "year",
+            "month",
+            "state_abb",
+            "state",
+            "qtd_agencias_linhas",
+            *COLUNAS_CRIME,
+        )
+        .sort("date", "state_abb")
     )
-    extra = f" | {detalhe}" if detalhe else ""
-    delta_str = f" | delta={delta_mem_mb:+.2f}MB" if delta_mem_mb is not None else ""
-    print(f"[{etapa}] ({ferramenta}/{modo}){extra} -> {tempo_s:.4f}s | pico={pico_mem_mb:.2f}MB{delta_str}")
 
 
-def _ler_brutos_polars(arquivos: list[Path], engine: str) -> pl.DataFrame:
-    frames: list[pl.DataFrame] = []
-    for arq in arquivos:
-        if arq.suffix.lower() == ".parquet":
-            lf = pl.scan_parquet(arq)
-        elif arq.suffix.lower() == ".csv":
-            lf = pl.scan_csv(
-                arq,
-                infer_schema_length=10_000,
-                null_values=["NA", ""],
-                schema_overrides={"zip_code": pl.String},
-            )
-        else:
-            raise ValueError(f"Extensão não suportada: {arq.suffix}")
-        frames.append(lf.collect(engine=engine))
+def _escrever_saida_polars(
+    df_proc: pl.DataFrame,
+    formato_saida: str,
+    engine: str,
+    fmt_entrada: str,
+    tam_entrada_mb: float | None,
+    saida_sem_ext: Path,
+) -> None:
+    fmt_out = formato_saida.lower()
+    if fmt_out in ("parquet", "ambos"):
+        arq_pq = saida_sem_ext.with_suffix(".parquet")
+        executar_com_medicao_e_log(
+            etapa="escrita_crimes_parquet",
+            ferramenta="polars",
+            modo=engine,
+            formato_entrada=fmt_entrada,
+            formato_saida="parquet",
+            tam_entrada_mb=tam_entrada_mb,
+            fn_acao=lambda: df_proc.write_parquet(arq_pq),
+            fn_tam_saida=lambda _: tamanho_arquivo_mb(arq_pq),
+            fn_dimensoes=lambda _: (df_proc.height, df_proc.width),
+            detalhe=f"parquet -> {arq_pq.name}",
+        )
 
-    if len(frames) == 1:
-        return frames[0]
-    return pl.concat(frames, how="diagonal_relaxed")
+    if fmt_out in ("csv", "ambos"):
+        arq_csv = saida_sem_ext.with_suffix(".csv")
+        executar_com_medicao_e_log(
+            etapa="escrita_crimes_csv",
+            ferramenta="polars",
+            modo=engine,
+            formato_entrada=fmt_entrada,
+            formato_saida="csv",
+            tam_entrada_mb=tam_entrada_mb,
+            fn_acao=lambda: df_proc.write_csv(arq_csv),
+            fn_tam_saida=lambda _: tamanho_arquivo_mb(arq_csv),
+            fn_dimensoes=lambda _: (df_proc.height, df_proc.width),
+            detalhe=f"csv -> {arq_csv.name}",
+        )
 
 
 def rodar_polars(
     engine: str = "auto",
     formato_entrada: str = "auto",
     formato_saida: str = "parquet",
-) -> None:
-    PASTA_PROC.mkdir(parents=True, exist_ok=True)
-    arquivos, fmt_entrada = _resolver_arquivos_crimes(formato_entrada)
+    anos: list[int] | None = None,
+    pasta_raw: Path | None = None,
+    saida_sem_ext: Path = SAIDA_CRIMES_SEM_EXT,
+) -> pl.DataFrame:
+    anos_alvo = normalizar_anos(anos)
+    saida_sem_ext.parent.mkdir(parents=True, exist_ok=True)
+    arquivos, fmt_entrada = resolver_arquivos_crimes(
+        formato_entrada,
+        anos=anos_alvo,
+        pasta_raw=pasta_raw or (saida_sem_ext.parent.parent / "raw"),
+    )
     tam_entrada_mb = tamanho_arquivo_mb(arquivos)
 
-    # 1. Leitura
-    with medir_bloco() as m_read:
-        df_bruto = _ler_brutos_polars(arquivos, engine)
-    _log_etapa(
-        "leitura_crimes_brutos",
-        "polars",
-        engine,
-        fmt_entrada,
-        "-",
-        tam_entrada_mb,
-        None,
-        df_bruto.height,
-        df_bruto.width,
-        m_read.tempo_s,
-        m_read.pico_mem_mb,
-        m_read.mem_fim_mb,
-        m_read.delta_mem_mb,
-        f"{fmt_entrada} {tam_entrada_mb:.2f}MB",
+    lf_plano = _plano_transformacao_polars(arquivos, anos_alvo)
+
+    df_proc: pl.DataFrame = executar_com_medicao_e_log(
+        etapa="transformacao_agregacao_crimes",
+        ferramenta="polars",
+        modo=engine,
+        formato_entrada=fmt_entrada,
+        formato_saida="-",
+        tam_entrada_mb=tam_entrada_mb,
+        fn_acao=lambda: lf_plano.collect(engine=engine),
+        fn_dimensoes=lambda df: (df.height, df.width),
+        detalhe=f"anos={anos_alvo}",
     )
 
-    # 2. Transformação e agregação
-    with medir_bloco() as m_proc:
-        df_proc = (
-            df_bruto.lazy()
-            .filter(
-                pl.col("year").is_in([2012, 2013, 2014])
-                & pl.col("state_abb").is_not_null()
-                & (~pl.col("state_abb").is_in(FORA_ESCOPO_ESTADOS))
-            )
-            .select(
-                "date",
-                "year",
-                "month",
-                pl.col("state_abb").str.strip_chars().str.to_uppercase(),
-                pl.col("state").str.strip_chars().str.to_lowercase(),
-                *[pl.col(c).cast(pl.Int64, strict=False).fill_null(0) for c in COLUNAS_CRIME],
-            )
-            .group_by("date", "year", "month", "state_abb", "state")
-            .agg(
-                pl.len().alias("qtd_agencias_linhas"),
-                *[pl.col(c).sum() for c in COLUNAS_CRIME],
-            )
-            .sort("date", "state_abb")
-            .collect(engine=engine)
-        )
-    _log_etapa(
-        "transformacao_agregacao_crimes",
-        "polars",
-        engine,
-        fmt_entrada,
-        "-",
-        tam_entrada_mb,
-        None,
-        df_proc.height,
-        df_proc.width,
-        m_proc.tempo_s,
-        m_proc.pico_mem_mb,
-        m_proc.mem_fim_mb,
-        m_proc.delta_mem_mb,
-        f"shape={df_proc.shape}",
+    _escrever_saida_polars(
+        df_proc=df_proc,
+        formato_saida=formato_saida,
+        engine=engine,
+        fmt_entrada=fmt_entrada,
+        tam_entrada_mb=tam_entrada_mb,
+        saida_sem_ext=saida_sem_ext,
     )
-
-    # 3. Escrita por formato escolhido
-    fmt_out = formato_saida.lower()
-    if fmt_out in ("parquet", "ambos"):
-        arq_pq = SAIDA_SEM_EXT.with_suffix(".parquet")
-        with medir_bloco() as m_pq:
-            df_proc.write_parquet(arq_pq)
-        tam_pq = tamanho_arquivo_mb(arq_pq)
-        _log_etapa(
-            "escrita_crimes_parquet",
-            "polars",
-            engine,
-            fmt_entrada,
-            "parquet",
-            tam_entrada_mb,
-            tam_pq,
-            df_proc.height,
-            df_proc.width,
-            m_pq.tempo_s,
-            m_pq.pico_mem_mb,
-            m_pq.mem_fim_mb,
-            m_pq.delta_mem_mb,
-            f"parquet {tam_pq:.2f}MB",
-        )
-
-    if fmt_out in ("csv", "ambos"):
-        arq_csv = SAIDA_SEM_EXT.with_suffix(".csv")
-        with medir_bloco() as m_csv:
-            df_proc.write_csv(arq_csv)
-        tam_csv = tamanho_arquivo_mb(arq_csv)
-        _log_etapa(
-            "escrita_crimes_csv",
-            "polars",
-            engine,
-            fmt_entrada,
-            "csv",
-            tam_entrada_mb,
-            tam_csv,
-            df_proc.height,
-            df_proc.width,
-            m_csv.tempo_s,
-            m_csv.pico_mem_mb,
-            m_csv.mem_fim_mb,
-            m_csv.delta_mem_mb,
-            f"csv {tam_csv:.2f}MB",
-        )
-
-
-def _sql_leitura_duckdb(arquivos: list[Path]) -> str:
-    extensoes = {p.suffix.lower() for p in arquivos}
-    lista_sql = [str(p).replace("\\", "/") for p in arquivos]
-    if extensoes == {".parquet"}:
-        return f"read_parquet('{lista_sql[0]}')" if len(lista_sql) == 1 else f"read_parquet({lista_sql}, union_by_name=true)"
-    if extensoes == {".csv"}:
-        return f"read_csv('{lista_sql[0]}', auto_detect=true)" if len(lista_sql) == 1 else f"read_csv({lista_sql}, union_by_name=true, auto_detect=true)"
-    raise ValueError(f"Mistura de extensões não suportada no DuckDB: {extensoes}")
+    return df_proc
 
 
 def rodar_duckdb(
     formato_entrada: str = "auto",
     formato_saida: str = "parquet",
-) -> None:
-    PASTA_PROC.mkdir(parents=True, exist_ok=True)
-    arquivos, fmt_entrada = _resolver_arquivos_crimes(formato_entrada)
-    tam_entrada_mb = tamanho_arquivo_mb(arquivos)
-    leitura_sql = _sql_leitura_duckdb(arquivos)
-
-    somas_sql = ",\n                ".join(
-        f"COALESCE(SUM(CAST({c} AS BIGINT)), 0) AS {c}" for c in COLUNAS_CRIME
+    anos: list[int] | None = None,
+    pasta_raw: Path | None = None,
+    saida_sem_ext: Path = SAIDA_CRIMES_SEM_EXT,
+) -> tuple[int, int]:
+    anos_alvo = normalizar_anos(anos)
+    saida_sem_ext.parent.mkdir(parents=True, exist_ok=True)
+    arquivos, fmt_entrada = resolver_arquivos_crimes(
+        formato_entrada,
+        anos=anos_alvo,
+        pasta_raw=pasta_raw or (saida_sem_ext.parent.parent / "raw"),
     )
+    tam_entrada_mb = tamanho_arquivo_mb(arquivos)
+    leitura_sql = sql_leitura_duckdb(arquivos, schema_sql=DUCKDB_SCHEMA_CRIMES_SQL)
+
+    anos_sql = ", ".join(str(a) for a in anos_alvo)
+    fora_sql = ", ".join(f"'{s}'" for s in FORA_ESCOPO_ESTADOS)
+    somas_sql = ",\n                    ".join(
+        f"COALESCE(SUM(TRY_CAST({c} AS BIGINT)), 0)::BIGINT AS {c}" for c in COLUNAS_CRIME
+    )
+    cols_select_sql = ",\n                        ".join(COLUNAS_CRIME)
 
     con = duckdb.connect()
     try:
-        # 1. Leitura
-        with medir_bloco() as m_read:
-            con.execute(f"CREATE OR REPLACE TEMP TABLE tmp_bruto AS SELECT * FROM {leitura_sql};")
-            n_bruto, m_bruto = con.execute(
-                "SELECT COUNT(*), (SELECT COUNT(*) FROM (SELECT * FROM tmp_bruto LIMIT 0)) FROM tmp_bruto"
-            ).fetchone()
-        _log_etapa(
-            "leitura_crimes_brutos",
-            "duckdb",
-            "sql",
-            fmt_entrada,
-            "-",
-            tam_entrada_mb,
-            None,
-            int(n_bruto),
-            int(m_bruto),
-            m_read.tempo_s,
-            m_read.pico_mem_mb,
-            m_read.mem_fim_mb,
-            m_read.delta_mem_mb,
-            f"{fmt_entrada} {tam_entrada_mb:.2f}MB",
-        )
-
-        # 2. Transformação e agregação
-        with medir_bloco() as m_proc:
+        def _exec_agregacao() -> tuple[int, int]:
             con.execute(
                 f"""
                 CREATE OR REPLACE TEMP TABLE tmp_agregado AS
+                WITH base_limpa AS (
+                    SELECT
+                        NULLIF(TRIM(CAST(date AS VARCHAR)), '') AS date,
+                        TRY_CAST(year AS BIGINT) AS year,
+                        LOWER(NULLIF(TRIM(CAST(month AS VARCHAR)), '')) AS month,
+                        UPPER(NULLIF(TRIM(CAST(state_abb AS VARCHAR)), '')) AS state_abb,
+                        LOWER(NULLIF(TRIM(CAST(state AS VARCHAR)), '')) AS state_norm,
+                        {cols_select_sql}
+                    FROM {leitura_sql}
+                )
                 SELECT
                     date,
                     year,
                     month,
-                    UPPER(TRIM(state_abb)) AS state_abb,
-                    LOWER(TRIM(state)) AS state,
-                    COUNT(*) AS qtd_agencias_linhas,
+                    state_abb,
+                    MIN(state_norm) FILTER (WHERE state_norm IS NOT NULL) AS state,
+                    COUNT(*)::BIGINT AS qtd_agencias_linhas,
                     {somas_sql}
-                FROM tmp_bruto
-                WHERE year IN (2012, 2013, 2014)
+                FROM base_limpa
+                WHERE year IN ({anos_sql})
                   AND state_abb IS NOT NULL
-                  AND UPPER(TRIM(state_abb)) NOT IN ('CZ', 'DC', 'GU', 'NA', 'PR')
-                GROUP BY date, year, month, UPPER(TRIM(state_abb)), LOWER(TRIM(state))
+                  AND state_abb NOT IN ({fora_sql})
+                GROUP BY date, year, month, state_abb
                 ORDER BY date, state_abb;
                 """
             )
             linhas = int(con.execute("SELECT COUNT(*) FROM tmp_agregado").fetchone()[0])
             colunas = int(len(con.execute("SELECT * FROM tmp_agregado LIMIT 0").description))
-        _log_etapa(
-            "transformacao_agregacao_crimes",
-            "duckdb",
-            "sql",
-            fmt_entrada,
-            "-",
-            tam_entrada_mb,
-            None,
-            linhas,
-            colunas,
-            m_proc.tempo_s,
-            m_proc.pico_mem_mb,
-            m_proc.mem_fim_mb,
-            m_proc.delta_mem_mb,
-            f"shape=({linhas}, {colunas})",
+            return linhas, colunas
+
+        linhas, colunas = executar_com_medicao_e_log(
+            etapa="transformacao_agregacao_crimes",
+            ferramenta="duckdb",
+            modo="sql",
+            formato_entrada=fmt_entrada,
+            formato_saida="-",
+            tam_entrada_mb=tam_entrada_mb,
+            fn_acao=_exec_agregacao,
+            fn_dimensoes=lambda dims: dims,
+            detalhe=f"anos={anos_alvo}",
         )
 
-        # 3. Escrita por formato escolhido
         fmt_out = formato_saida.lower()
         if fmt_out in ("parquet", "ambos"):
-            arq_pq = SAIDA_SEM_EXT.with_suffix(".parquet")
-            arq_pq_sql = str(arq_pq).replace("\\", "/")
-            with medir_bloco() as m_pq:
-                con.execute(f"COPY tmp_agregado TO '{arq_pq_sql}' (FORMAT PARQUET);")
-            tam_pq = tamanho_arquivo_mb(arq_pq)
-            _log_etapa(
-                "escrita_crimes_parquet",
-                "duckdb",
-                "sql",
-                fmt_entrada,
-                "parquet",
-                tam_entrada_mb,
-                tam_pq,
-                linhas,
-                colunas,
-                m_pq.tempo_s,
-                m_pq.pico_mem_mb,
-                m_pq.mem_fim_mb,
-                m_pq.delta_mem_mb,
-                f"parquet {tam_pq:.2f}MB",
+            arq_pq = saida_sem_ext.with_suffix(".parquet")
+            arq_pq_sql = str(arq_pq).replace("\\", "/").replace("'", "''")
+            executar_com_medicao_e_log(
+                etapa="escrita_crimes_parquet",
+                ferramenta="duckdb",
+                modo="sql",
+                formato_entrada=fmt_entrada,
+                formato_saida="parquet",
+                tam_entrada_mb=tam_entrada_mb,
+                fn_acao=lambda: con.execute(f"COPY tmp_agregado TO '{arq_pq_sql}' (FORMAT PARQUET);"),
+                fn_tam_saida=lambda _: tamanho_arquivo_mb(arq_pq),
+                fn_dimensoes=lambda _: (linhas, colunas),
+                detalhe=f"parquet -> {arq_pq.name}",
             )
 
         if fmt_out in ("csv", "ambos"):
-            arq_csv = SAIDA_SEM_EXT.with_suffix(".csv")
-            arq_csv_sql = str(arq_csv).replace("\\", "/")
-            with medir_bloco() as m_csv:
-                con.execute(f"COPY tmp_agregado TO '{arq_csv_sql}' (FORMAT CSV, HEADER TRUE);")
-            tam_csv = tamanho_arquivo_mb(arq_csv)
-            _log_etapa(
-                "escrita_crimes_csv",
-                "duckdb",
-                "sql",
-                fmt_entrada,
-                "csv",
-                tam_entrada_mb,
-                tam_csv,
-                linhas,
-                colunas,
-                m_csv.tempo_s,
-                m_csv.pico_mem_mb,
-                m_csv.mem_fim_mb,
-                m_csv.delta_mem_mb,
-                f"csv {tam_csv:.2f}MB",
+            arq_csv = saida_sem_ext.with_suffix(".csv")
+            arq_csv_sql = str(arq_csv).replace("\\", "/").replace("'", "''")
+            executar_com_medicao_e_log(
+                etapa="escrita_crimes_csv",
+                ferramenta="duckdb",
+                modo="sql",
+                formato_entrada=fmt_entrada,
+                formato_saida="csv",
+                tam_entrada_mb=tam_entrada_mb,
+                fn_acao=lambda: con.execute(f"COPY tmp_agregado TO '{arq_csv_sql}' (FORMAT CSV, HEADER TRUE);"),
+                fn_tam_saida=lambda _: tamanho_arquivo_mb(arq_csv),
+                fn_dimensoes=lambda _: (linhas, colunas),
+                detalhe=f"csv -> {arq_csv.name}",
             )
+
+        return linhas, colunas
     finally:
         con.close()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Transformação e benchmark de crimes EUA (2012-2014, 50 estados)."
+        description="Transformação e benchmark de crimes EUA por período e estado."
     )
     parser.add_argument("modo", choices=["polars", "streaming", "duckdb"])
-    parser.add_argument(
-        "--entrada",
-        choices=["auto", "parquet", "csv"],
-        default="auto",
-        help="Formato de leitura das bases brutas (auto, parquet ou csv).",
-    )
-    parser.add_argument(
-        "--saida",
-        choices=["parquet", "csv", "ambos"],
-        default="parquet",
-        help="Formato de gravação da tabela agregada (parquet, csv ou ambos).",
-    )
+    parser.add_argument("--entrada", choices=["auto", "parquet", "csv"], default="auto")
+    parser.add_argument("--saida", choices=["parquet", "csv", "ambos"], default="parquet")
+    parser.add_argument("--anos", type=int, nargs="+", default=ANOS_PADRAO)
     args = parser.parse_args()
 
     if args.modo == "polars":
-        rodar_polars("auto", formato_entrada=args.entrada, formato_saida=args.saida)
+        rodar_polars("auto", formato_entrada=args.entrada, formato_saida=args.saida, anos=args.anos)
     elif args.modo == "streaming":
-        rodar_polars("streaming", formato_entrada=args.entrada, formato_saida=args.saida)
+        rodar_polars("streaming", formato_entrada=args.entrada, formato_saida=args.saida, anos=args.anos)
     elif args.modo == "duckdb":
-        rodar_duckdb(formato_entrada=args.entrada, formato_saida=args.saida)
+        rodar_duckdb(formato_entrada=args.entrada, formato_saida=args.saida, anos=args.anos)
 
 
 if __name__ == "__main__":
