@@ -1,17 +1,17 @@
-# Ambiente virtual e caches
+# Ambiente virtual, caches e instalacao local
 .venv/
 venv/
 __pycache__/
 *.py[cod]
-*$py.class
+*.egg-info/
+build/
+dist/
 .pytest_cache/
 .ruff_cache/
 
-# Dados pesados (brutos e intermediários/processados)
-data/raw/*
-data/processed/*
-!data/raw/.gitkeep
-!data/processed/.gitkeep
+# Dados e resultados (ficam fora do repositorio)
+data/
+outputs/
 *.csv
 *.parquet
 
@@ -19,4 +19,5 @@ data/processed/*
 .env
 .DS_Store
 
-/outputs
+# Area temporaria do DuckDB
+.tmp/

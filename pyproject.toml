@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bench-gta-crimes"
+version = "0.1.0"
+description = "Benchmark de estudo: Polars (memoria e streaming) e DuckDB sobre CSV e Parquet."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "polars==2.2.0",
+    "duckdb==2.0.1",
+    "matplotlib==3.11.2",
+    "psutil==7.2.2",
+    "pyyaml==6.0.4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==9.2.0", "ruff==0.17.7"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
