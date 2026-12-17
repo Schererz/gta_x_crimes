@@ -10,8 +10,12 @@ dist/
 .ruff_cache/
 
 # Dados e resultados (ficam fora do repositorio)
-data/
-outputs/
+# (so os .gitkeep entram, para as pastas existirem num clone novo)
+data/**
+!data/**/
+!data/**/.gitkeep
+outputs/*
+!outputs/.gitkeep
 *.csv
 *.parquet
 
